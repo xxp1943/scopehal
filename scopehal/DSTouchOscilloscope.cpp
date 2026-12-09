@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
+#include <ctime>
 #include <thread>
 
 using namespace std;
@@ -106,7 +107,7 @@ static const uint64_t RATIO_X1000[] =
 DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	: SCPIDevice(transport, false)
 	, SCPIInstrument(transport, false)
-	, m_model(MODEL_DS4T252)
+	, m_modelId(MODEL_DS4T252)
 	, m_maxSampleRate(DS4T252_MAX_RATE)
 	, m_tr(dynamic_cast<DSTouchTransport*>(transport))
 	, m_triggerMargin(9)
@@ -141,10 +142,11 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 		return;
 	}
 
-	m_model = (m_params.maxSampleRate >= DS4T1012_MAX_RATE) ? MODEL_DS4T1012 : MODEL_DS4T252;
+	m_modelId = (m_params.maxSampleRate >= DS4T1012_MAX_RATE) ? MODEL_DS4T1012 : MODEL_DS4T252;
 	m_maxSampleRate = m_params.maxSampleRate ? m_params.maxSampleRate :
-		((m_model == MODEL_DS4T1012) ? DS4T1012_MAX_RATE : DS4T252_MAX_RATE);
-	m_model_name = (m_model == MODEL_DS4T1012) ? "DS4T1012" : "DS4T252";
+		((m_modelId == MODEL_DS4T1012) ? DS4T1012_MAX_RATE : DS4T252_MAX_RATE);
+	m_model_name = (m_modelId == MODEL_DS4T1012) ? "DS4T1012" : "DS4T252";
+	m_model = m_model_name;
 	LogDebug("DSTouchOscilloscope: connected to %s, max sample rate %llu Sa/s\n",
 		m_model_name.c_str(), (unsigned long long)m_maxSampleRate);
 
@@ -204,6 +206,7 @@ void DSTouchOscilloscope::SendSCPI(const char* fmt, ...)
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 
+	LogDebug("DSTouchOscilloscope: SCPI \"%s\"\n", buf);
 	m_tr->SendSCPI(buf);
 }
 
@@ -625,9 +628,25 @@ bool DSTouchOscilloscope::AcquireData()
 	int64_t frac = (int64_t)((now - (double)sec) * FS_PER_SECOND);
 
 	vector<uint8_t> raw(samplesPerChannel);
+
+	// The frame tells us how many lanes it actually carries. If the instrument ended up with
+	// a different channel count than our cache (a change that didn't take effect yet), only
+	// render the channels that are really present instead of duplicating data across lanes.
+	size_t firstEnabled = 2;
+	for(size_t c = 0; c < 2; c++)
+	{
+		if(m_params.channels[c].enabled)
+		{
+			firstEnabled = c;
+			break;
+		}
+	}
+
 	for(size_t c = 0; c < 2; c++)
 	{
 		if(!m_params.channels[c].enabled)
+			continue;
+		if((nch == 1) && (c != firstEnabled))
 			continue;
 
 		ChannelsDownloadStatusUpdate(c, InstrumentChannel::DownloadState::DOWNLOAD_IN_PROGRESS, 0.0);
@@ -646,11 +665,14 @@ bool DSTouchOscilloscope::AcquireData()
 		wfm->PrepareForCpuAccess();
 
 		double gain = VoltsPerCode(c);
+
+		// ConvertUnsigned8BitSamples() computes (sample * gain - offset), so a positive offset
+		// puts the ADC mid code at zero volts.
 		ConvertUnsigned8BitSamples(
 			wfm->m_samples.GetCpuPointer(),
 			raw.data(),
 			(float)gain,
-			(float)(-ADC_MID * gain),
+			(float)(ADC_MID * gain),
 			samplesPerChannel);
 
 		wfm->MarkSamplesModifiedFromCpu();
@@ -729,17 +751,17 @@ bool DSTouchOscilloscope::IsTriggerArmed()
 
 const uint64_t* DSTouchOscilloscope::TimebaseTable()
 {
-	return (m_model == MODEL_DS4T1012) ? TIMEBASE_1012 : TIMEBASE_252;
+	return (m_modelId == MODEL_DS4T1012) ? TIMEBASE_1012 : TIMEBASE_252;
 }
 
 const uint64_t* DSTouchOscilloscope::VdivTable()
 {
-	return (m_model == MODEL_DS4T1012) ? VDIV_1012 : VDIV_252;
+	return (m_modelId == MODEL_DS4T1012) ? VDIV_1012 : VDIV_252;
 }
 
 const uint64_t* DSTouchOscilloscope::DepthTable()
 {
-	return (m_model == MODEL_DS4T1012) ? DEPTH_1012 : DEPTH_252;
+	return (m_modelId == MODEL_DS4T1012) ? DEPTH_1012 : DEPTH_252;
 }
 
 const uint64_t* DSTouchOscilloscope::RatioTable()
@@ -843,15 +865,21 @@ vector<uint64_t> DSTouchOscilloscope::GetSampleDepthsInterleaved()
 
 uint64_t DSTouchOscilloscope::GetSampleRate()
 {
-	// Prefer the divider reported by the instrument
+	// Prefer the divider reported by the instrument, but sanity check it against the requested
+	// window: the divider is updated asynchronously and can lag behind a depth change.
+	uint64_t rate = 0;
 	if(m_params.sampleRateDivider && m_params.maxSampleRate)
-		return m_params.maxSampleRate / m_params.sampleRateDivider;
+		rate = m_params.maxSampleRate / m_params.sampleRateDivider;
 
 	uint64_t perChannel = DepthPerChannel();
 	if(m_params.timeBasePs && perChannel)
-		return (uint64_t)llround((double)perChannel * 1e12 / (double)m_params.timeBasePs);
+	{
+		uint64_t fromWindow = (uint64_t)llround((double)perChannel * 1e12 / (double)m_params.timeBasePs);
+		if(fromWindow && (!rate || (fromWindow > (rate * 5 / 4)) || (fromWindow < (rate * 4 / 5))))
+			rate = fromWindow;
+	}
 
-	return 1;
+	return rate ? rate : 1;
 }
 
 uint64_t DSTouchOscilloscope::GetSampleDepth()

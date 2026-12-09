@@ -42,6 +42,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #include <ws2tcpip.h>
@@ -413,6 +414,7 @@ bool DSTouchTransport::IsCommandBatchingSupported()
 
 bool DSTouchTransport::IsConnected()
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
 	if(!m_token)
 		return false;
 	return (now_ms() - m_lastRxMs) < LINK_TIMEOUT_MS;
@@ -423,6 +425,7 @@ bool DSTouchTransport::IsConnected()
 
 bool DSTouchTransport::SendSCPI(const string& text)
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
 	if(!m_token)
 		return false;
 
@@ -440,36 +443,44 @@ bool DSTouchTransport::SendSCPI(const string& text)
 
 bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeoutMs)
 {
-	if(!m_token)
-		return false;
+	{
+		lock_guard<recursive_mutex> lock(m_rxMutex);
+		if(!m_token)
+			return false;
+		m_haveParams = false;
+	}
 
-	m_haveParams = false;
 	SendWithToken(CMD_PARAM_LIST, nullptr, 0);
 
 	uint64_t start = now_ms();
-	while(!m_haveParams && ((now_ms() - start) < timeoutMs))
+	while((now_ms() - start) < timeoutMs)
 	{
 		Poll();
+
+		lock_guard<recursive_mutex> lock(m_rxMutex);
+		if(m_haveParams)
+		{
+			m_haveParams = false;
+			params = m_params;
+			return true;
+		}
+
 		this_thread::sleep_for(chrono::milliseconds(1));
 	}
 
-	if(!m_haveParams)
-	{
-		LogWarning("DSTouchTransport: timed out waiting for parameter block\n");
-		return false;
-	}
-
-	params = m_params;
-	return true;
+	LogWarning("DSTouchTransport: timed out waiting for parameter block\n");
+	return false;
 }
 
 bool DSTouchTransport::HasFrame()
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
 	return !m_frames.empty();
 }
 
 bool DSTouchTransport::TakeFrame(Frame& frame)
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
 	if(m_frames.empty())
 		return false;
 	frame = std::move(m_frames.front());
@@ -556,6 +567,8 @@ void DSTouchTransport::FlushAcks()
 
 void DSTouchTransport::Poll()
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+
 	if(!m_socket.IsValid())
 		return;
 
