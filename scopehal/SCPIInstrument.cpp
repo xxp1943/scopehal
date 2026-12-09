@@ -133,6 +133,7 @@ string to_string(SCPITransportType transportType)
 		case SCPITransportType::TRANSPORT_VICP: return "vicp";
 		case SCPITransportType::TRANSPORT_SOCKETCAN: return "socketcan";
 		case SCPITransportType::TRANSPORT_LXI: return "lxi";
+	case SCPITransportType::TRANSPORT_DSTOUCH: return "dstouch";
 	}
 	return "unknown";
 }

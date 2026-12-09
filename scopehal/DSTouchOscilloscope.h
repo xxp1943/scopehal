@@ -1,0 +1,198 @@
+/***********************************************************************************************************************
+*                                                                                                                      *
+* libscopehal                                                                                                          *
+*                                                                                                                      *
+* Copyright (c) 2012-2026 Andrew D. Zonenberg and contributors                                                         *
+* All rights reserved.                                                                                                 *
+*                                                                                                                      *
+* Redistribution and use in source and binary forms, with or without modification, are permitted provided that the     *
+* following conditions are met:                                                                                        *
+*                                                                                                                      *
+*    * Redistributions of source code must retain the above copyright notice, this list of conditions, and the         *
+*      following disclaimer.                                                                                           *
+*                                                                                                                      *
+*    * Redistributions in binary form must reproduce the above copyright notice, this list of conditions, and the      *
+*      following disclaimer in the documentation and/or other materials provided with the distribution.                *
+*                                                                                                                      *
+*    * Neither the name of the author nor the names of any contributors may be used to endorse or promote products     *
+*      derived from this software without specific prior written permission.                                           *
+*                                                                                                                      *
+* THIS SOFTWARE IS PROVIDED BY THE AUTHORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED   *
+* TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL *
+* THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, *
+* BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS          *
+* INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT          *
+* (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE       *
+* POSSIBILITY OF SUCH DAMAGE.                                                                                          *
+*                                                                                                                      *
+***********************************************************************************************************************/
+
+/**
+	@file
+	@brief Declaration of DSTouchOscilloscope
+ */
+
+#ifndef DSTouchOscilloscope_h
+#define DSTouchOscilloscope_h
+
+#include "SCPIOscilloscope.h"
+#include "SCPIInstrument.h"
+#include "DSTouchTransport.h"
+
+/**
+	@brief DSTouch (Pushi) DS4T252 / DS4T1012 handheld oscilloscope, reached through its Wi-Fi module
+ */
+class DSTouchOscilloscope : public SCPIOscilloscope
+{
+public:
+	DSTouchOscilloscope(SCPITransport* transport);
+	virtual ~DSTouchOscilloscope();
+
+	//not copyable or assignable
+	DSTouchOscilloscope(const DSTouchOscilloscope& rhs) = delete;
+	DSTouchOscilloscope& operator=(const DSTouchOscilloscope& rhs) = delete;
+
+	enum Model
+	{
+		MODEL_DS4T252,
+		MODEL_DS4T1012
+	};
+
+	//Device information
+	virtual unsigned int GetInstrumentTypes() const override;
+	virtual uint32_t GetInstrumentTypesForChannel(size_t i) const override;
+
+	virtual void FlushConfigCache() override;
+	virtual void BackgroundProcessing() override;
+
+	//Channel configuration
+	virtual bool IsChannelEnabled(size_t i) override;
+	virtual void EnableChannel(size_t i) override;
+	virtual void DisableChannel(size_t i) override;
+	virtual OscilloscopeChannel::CouplingType GetChannelCoupling(size_t i) override;
+	virtual void SetChannelCoupling(size_t i, OscilloscopeChannel::CouplingType type) override;
+	virtual std::vector<OscilloscopeChannel::CouplingType> GetAvailableCouplings(size_t i) override;
+	virtual double GetChannelAttenuation(size_t i) override;
+	virtual void SetChannelAttenuation(size_t i, double atten) override;
+	virtual unsigned int GetChannelBandwidthLimit(size_t i) override;
+	virtual void SetChannelBandwidthLimit(size_t i, unsigned int limit_mhz) override;
+	virtual std::vector<unsigned int> GetChannelBandwidthLimiters(size_t i) override;
+	virtual float GetChannelVoltageRange(size_t i, size_t stream) override;
+	virtual void SetChannelVoltageRange(size_t i, size_t stream, float range) override;
+	virtual OscilloscopeChannel* GetExternalTrigger() override;
+	virtual float GetChannelOffset(size_t i, size_t stream) override;
+	virtual void SetChannelOffset(size_t i, size_t stream, float offset) override;
+	virtual bool CanInvert(size_t i) override;
+	virtual void Invert(size_t i, bool invert) override;
+	virtual bool IsInverted(size_t i) override;
+
+	//Triggering
+	virtual Oscilloscope::TriggerMode PollTrigger() override;
+	virtual bool AcquireData() override;
+	virtual void Start() override;
+	virtual void StartSingleTrigger() override;
+	virtual void Stop() override;
+	virtual void ForceTrigger() override;
+	virtual bool IsTriggerArmed() override;
+	virtual void PushTrigger() override;
+	virtual void PullTrigger() override;
+	virtual std::vector<std::string> GetTriggerTypes() override;
+
+	//Timebase
+	virtual std::vector<uint64_t> GetSampleRatesNonInterleaved() override;
+	virtual std::vector<uint64_t> GetSampleRatesInterleaved() override;
+	virtual std::set<InterleaveConflict> GetInterleaveConflicts() override;
+	virtual std::vector<uint64_t> GetSampleDepthsNonInterleaved() override;
+	virtual std::vector<uint64_t> GetSampleDepthsInterleaved() override;
+	virtual uint64_t GetSampleRate() override;
+	virtual uint64_t GetSampleDepth() override;
+	virtual void SetSampleDepth(uint64_t depth) override;
+	virtual void SetSampleRate(uint64_t rate) override;
+	virtual bool IsInterleaving() override;
+	virtual bool SetInterleaving(bool combine) override;
+	virtual void SetTriggerOffset(int64_t offset) override;
+	virtual int64_t GetTriggerOffset() override;
+
+	//Driver identification
+	static std::string GetDriverNameInternal();
+	static std::vector<SCPIInstrumentModel> GetDriverSupportedModels();
+
+	OSCILLOSCOPE_INITPROC(DSTouchOscilloscope)
+
+protected:
+	///@brief Send a SCPI command to the module, with printf style formatting
+	void SendSCPI(const char* fmt, ...);
+
+	///@brief Re-read the whole parameter block from the module
+	bool RefreshParams();
+
+	///@brief True if the given channel is physically present
+	bool IsValidChannel(size_t i);
+
+	///@brief Number of enabled analog channels (1 or 2), the protocol always captures both if both are on
+	size_t EnabledChannelCount();
+
+	///@brief Samples per channel for the current depth / channel count
+	uint64_t DepthPerChannel();
+
+	///@brief Volts per ADC code at the probe tip for a channel
+	double VoltsPerCode(size_t i);
+
+	///@brief ADC code (10..245) for a voltage at the probe tip on a channel
+	uint16_t VoltsToAdcCode(size_t i, double volts);
+
+	///@brief Voltage at the probe tip for an ADC code on a channel
+	double AdcCodeToVolts(size_t i, uint16_t code);
+
+	///@brief Re-send the trigger position after changing depth or channel count.
+	///The module computes trig_pos_percent = pos * 100 / (depth / nch) as a uint8 and the
+	///instrument rejects the whole configuration if that overflows, so we must keep it in range.
+	void SyncTriggerPosition();
+
+	///@brief Nearest value in a table (tables are sorted ascending, terminated by 0)
+	static uint64_t NearestTableValue(const uint64_t* table, uint64_t value);
+
+	///@brief Index of a value in a table, or -1
+	static int TableIndex(const uint64_t* table, uint64_t value);
+
+	///@brief Start one acquisition cycle (RUN) and arm our stop timer
+	void BeginAcquisition();
+
+	///@brief Timebase table for our model, in picoseconds per division
+	const uint64_t* TimebaseTable();
+
+	///@brief Vertical gain table for our model, in microvolts per division at the BNC
+	const uint64_t* VdivTable();
+
+	///@brief Sample depth table for our model
+	const uint64_t* DepthTable();
+
+	///@brief Probe ratio table (ratio * 1000)
+	const uint64_t* RatioTable();
+
+	///@brief Model specific settings
+	Model m_model;
+	uint64_t m_maxSampleRate;
+
+	///@brief Model name as reported to the UI ("DS4T252" / "DS4T1012")
+	std::string m_model_name;
+
+	///@brief Cached parameter block (source of truth for everything we can't change on the fly)
+	DSTouchTransport::Parameters m_params;
+
+	///@brief Transport, cast to our concrete type
+	DSTouchTransport* m_tr;
+
+	///@brief Trigger hysteresis step (0..15), matches the instrument's own UI
+	uint64_t m_triggerMargin;
+
+	///@brief Acquisition state
+	bool m_continuous;
+	bool m_stopSent;
+	uint64_t m_captureStartMs;
+
+	///@brief Time of the last frame, used for waveform timestamps
+	double m_lastFrameTime;
+};
+
+#endif

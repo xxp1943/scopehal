@@ -48,6 +48,7 @@
 #include "DemoPowerSupply.h"
 #include "DigilentOscilloscope.h"
 #include "DSLabsOscilloscope.h"
+#include "DSTouchOscilloscope.h"
 #include "KeysightDCA.h"
 #include "LeCroyOscilloscope.h"
 #include "LeCroyFWPOscilloscope.h"
@@ -239,6 +240,7 @@ void TransportStaticInit()
 	AddTransportClass(SCPIHIDTransport);
 	AddTransportClass(SCPINullTransport);
 	AddTransportClass(VICPSocketTransport);
+	AddTransportClass(DSTouchTransport);
 
 	//SocketCAN is a Linux-specific feature
 #ifdef __linux
@@ -320,6 +322,7 @@ void DriverStaticInit()
 	AddDriverClass(DemoOscilloscope);
 	AddDriverClass(DigilentOscilloscope);
 	AddDriverClass(DSLabsOscilloscope);
+	AddDriverClass(DSTouchOscilloscope);
 	AddDriverClass(HaasoscopePro);
 	AddDriverClass(KeysightDCA);
 	AddDriverClass(PicoOscilloscope);
