@@ -82,6 +82,7 @@ set(SCOPEHAL_SOURCES
 	SCPISocketCANTransport.cpp
 	SCPIUARTTransport.cpp
 	SCPIHIDTransport.cpp
+	DSTouchTransport.cpp
 	SCPIDevice.cpp
 
 	IBISParser.cpp
@@ -183,6 +184,7 @@ set(SCOPEHAL_SOURCES
 	DemoPowerSupply.cpp
 	DigilentOscilloscope.cpp
 	DSLabsOscilloscope.cpp
+	DSTouchOscilloscope.cpp
 	GWInstekGPDX303SPowerSupply.cpp
 	HaasoscopePro.cpp
 	KeysightDCA.cpp

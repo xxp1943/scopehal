@@ -131,6 +131,7 @@ uint32_t GetComputeBlockCount(size_t numGlobal, size_t blockSize);
 #include "SCPIUARTTransport.h"
 #include "SCPIHIDTransport.h"
 #include "VICPSocketTransport.h"
+#include "DSTouchTransport.h"
 #include "SCPIDevice.h"
 #ifdef __linux
 #include "SCPISocketCANTransport.h"
