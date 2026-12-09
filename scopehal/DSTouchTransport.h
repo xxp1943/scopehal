@@ -41,6 +41,7 @@
 
 #include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -213,6 +214,9 @@ protected:
 
 	///@brief Socket connected to the module's service port
 	Socket m_socket;
+
+	///@brief Guards all receive path state; the UI thread and the instrument thread can both poll
+	std::recursive_mutex m_rxMutex;
 
 	///@brief Address text as entered by the user (and persisted in the session file)
 	std::string m_args;

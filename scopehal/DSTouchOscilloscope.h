@@ -171,7 +171,7 @@ protected:
 	const uint64_t* RatioTable();
 
 	///@brief Model specific settings
-	Model m_model;
+	Model m_modelId;
 	uint64_t m_maxSampleRate;
 
 	///@brief Model name as reported to the UI ("DS4T252" / "DS4T1012")
