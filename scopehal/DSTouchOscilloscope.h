@@ -94,6 +94,8 @@ public:
 	virtual void Stop() override;
 	virtual void ForceTrigger() override;
 	virtual bool IsTriggerArmed() override;
+	virtual bool HasAutoTrigger() override;
+	virtual void StartAutoTrigger() override;
 	virtual void PushTrigger() override;
 	virtual void PullTrigger() override;
 	virtual std::vector<std::string> GetTriggerTypes() override;
