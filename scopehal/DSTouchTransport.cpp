@@ -359,6 +359,8 @@ bool DSTouchTransport::Connect()
 		return false;
 	}
 
+	LogDebug("DSTouchTransport: session token 0x%08X\n", m_token);
+
 	// Fetch the initial parameter block
 	Parameters params;
 	if(RequestParameters(params, 3000))
@@ -492,6 +494,19 @@ bool DSTouchTransport::ValidateFrame(const Frame& frame)
 {
 	if(frame.head.selectDepth == 0)
 		return false;
+
+	// The transfer size must match the header exactly. A short frame means we lost a chunk and
+	// the valid samples would be read from the wrong offset (the data is the tail of the blob),
+	// so drop it rather than render garbage.
+	if(frame.head.bytesNum == 0)
+		return false;
+	if(frame.data.size() != frame.head.bytesNum)
+	{
+		LogWarning("DSTouchTransport: frame size mismatch (%zu received, %llu expected), dropping\n",
+			frame.data.size(), (unsigned long long)frame.head.bytesNum);
+		return false;
+	}
+
 	if(frame.data.size() < frame.head.selectDepth)
 		return false;
 	if(frame.head.enabledChannels == 0)
@@ -512,6 +527,9 @@ void DSTouchTransport::SendWithToken(uint16_t cmd, const uint8_t* payload, size_
 	wr32(packet + 2, m_token);
 	if(len)
 		memcpy(packet + 6, payload, len);
+
+	LogDebug("DSTouchTransport: tx cmd=%u token=0x%08X len=%zu\n", cmd, m_token, len);
+
 	m_socket.SendLooped(packet, (int)(6 + len));
 }
 
