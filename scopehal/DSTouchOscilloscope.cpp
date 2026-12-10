@@ -60,7 +60,7 @@ static const uint64_t DS4T1012_MAX_RATE = 1000000000ULL;
 
 ///@brief The scope closes a relay when RUN starts and opens it on STOP; the input needs roughly
 /// 200 ms to settle, so every acquisition waits at least this long before capturing anything.
-static const uint64_t SETTLE_MS = 800;
+static const uint64_t SETTLE_MS = 1000;
 
 static const uint64_t TIMEBASE_252[] =
 {
@@ -121,8 +121,11 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
 	, m_delayMs(0)
-	, m_triggerLevelRestored(false)
+	, m_triggerLevelCode(127)
+	, m_sentinelActive(false)
 	, m_lastUploadRequestMs(0)
+	, m_lastRestoreMs(0)
+	, m_firstPollMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -279,6 +282,30 @@ bool DSTouchOscilloscope::RefreshParams()
 	// Keep the trigger away from a channel that isn't being captured
 	if(m_params.trigChannel >= 2)
 		m_params.trigChannel = 0;
+
+	{
+		size_t ch = m_params.trigChannel;
+		if(m_sentinelActive)
+		{
+			// The instrument is holding our arming sentinel; do not let it leak into the cached
+			// level, and do not let it overwrite the level we still have to restore.
+			m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
+		}
+		else
+		{
+			// A level at the top of the scale that we did not ask for is a leftover sentinel from
+			// an interrupted cycle (crash, timeout, older build). Fall back to the channel offset
+			// (screen centre) so the scope can trigger again.
+			if(m_params.channels[ch].triggerLevelCode >= 245)
+			{
+				LogWarning("DSTouchOscilloscope: stored trigger level %u looks like a leftover "
+					"arming sentinel, using the channel offset instead\n",
+					m_params.channels[ch].triggerLevelCode);
+				m_params.channels[ch].triggerLevelCode = m_params.channels[ch].offsetCode;
+			}
+			m_triggerLevelCode = m_params.channels[ch].triggerLevelCode;
+		}
+	}
 
 	return true;
 }
@@ -584,6 +611,7 @@ void DSTouchOscilloscope::PushTrigger()
 	m_params.trigChannel = (uint16_t)ch;
 	m_params.trigType = (uint16_t)edge;
 	m_params.channels[ch].triggerLevelCode = code;
+	m_triggerLevelCode = code;
 }
 
 void DSTouchOscilloscope::PullTrigger()
@@ -614,13 +642,20 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(m_tr && m_tr->ConsumeTransferError())
 	{
 		LogWarning("DSTouchOscilloscope: waveform transfer aborted by the instrument\n");
+		if(m_sentinelActive)
+			RestoreTriggerLevel();
 		m_triggerArmed = false;
 		m_stopSent = false;
 		return TRIGGER_MODE_STOP;
 	}
 
 	if(!m_triggerArmed)
+	{
+		// Never leave the arming sentinel behind if the acquisition is abandoned
+		if(m_sentinelActive)
+			RestoreTriggerLevel();
 		return TRIGGER_MODE_STOP;
+	}
 
 	// Normal and single: the instrument is armed with an unreachable trigger level so it cannot
 	// capture while the relay is still settling. Drop to the real level once it has settled,
@@ -629,17 +664,49 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	{
 		uint64_t now = DSTouchTransport::now_ms();
 
-		if(!m_triggerLevelRestored)
+		if(m_sentinelActive)
 		{
 			if((now - m_captureStartMs) >= SETTLE_MS)
+			{
+				// The capture requested by the STOP at the start of the cycle may still be in
+				// flight. Wait for it to finish, then throw it away: nothing can have triggered
+				// yet, the sentinel is still armed.
+				if(m_tr->IsTransferActive() && ((now - m_captureStartMs) < (SETTLE_MS + 3000)))
+					return TRIGGER_MODE_WAIT;
+
+				DSTouchTransport::Frame stale;
+				while(m_tr->TakeFrame(stale))
+				{
+				}
 				RestoreTriggerLevel();
+			}
 			return TRIGGER_MODE_WAIT;
 		}
 
-		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
+		// Only start asking once a capture can plausibly be finished: the scope rejects an upload
+		// request while it is still collecting and pops up "system busy" on its own screen, so
+		// wait for the level to be applied plus one capture time first.
+		if(now >= m_firstPollMs)
 		{
-			m_tr->RequestUpload();
-			m_lastUploadRequestMs = now;
+			// The module can drop a parameter written while it is still busy with the RUN
+			// configuration write. Re-sending the level is harmless, so repeat it until the
+			// waveform arrives.
+			if((now - m_lastRestoreMs) >= 1000)
+				RestoreTriggerLevel();
+
+			if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
+			{
+				m_tr->RequestUpload();
+				m_lastUploadRequestMs = now;
+			}
+			else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > (m_delayMs + 8000)))
+			{
+				LogWarning("DSTouchOscilloscope: no trigger within the timeout, giving up\n");
+				RestoreTriggerLevel();
+				m_triggerArmed = false;
+				m_stopSent = false;
+				return TRIGGER_MODE_STOP;
+			}
 		}
 		return TRIGGER_MODE_WAIT;
 	}
@@ -799,13 +866,12 @@ bool DSTouchOscilloscope::AcquireData()
 	m_lastFrameTime = now;
 
 	// Normal and auto repeat, single and force are one shot
+	// Let the module finish acknowledging the frame we just consumed before we ask for another
+	// one; overlapping cycles make it abort the next transfer. This matters for every mode: the
+	// UI can start the next single/force acquisition as soon as this one is displayed.
+	m_tr->Drain(250);
 	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
-	{
-		// Let the module finish acknowledging the frame we just consumed before we ask for another
-		// one; overlapping cycles make it abort the next transfer.
-		m_tr->Drain(250);
 		BeginAcquisition();
-	}
 	else
 		m_triggerArmed = false;
 
@@ -850,6 +916,23 @@ void DSTouchOscilloscope::BeginAcquisition()
 	{
 		case ACQ_SINGLE:
 		case ACQ_NORMAL:
+			// Bring the instrument back to a known idle state first. If the previous cycle was
+			// left half done the module can still be waiting for a configuration confirm; while
+			// it waits it does not forward parameter writes, so the arming below would never
+			// reach the scope and the acquisition would hang until the timeout.
+			SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+			if(m_tr)
+			{
+				// That STOP also asks for the previous waveform. It has to finish before we arm
+				// again: a RUN that overlaps an upload makes the module abort the new transfer.
+				// Throw the stale capture away.
+				m_tr->Drain(1500);
+				DSTouchTransport::Frame stale;
+				while(m_tr->TakeFrame(stale))
+				{
+				}
+			}
+
 			// Single acquisition with a normal trigger. The scope closes a relay on RUN and the
 			// input needs ~200 ms to settle, so arm with an unreachable trigger level first and
 			// only drop to the real level once the relay has settled (see PollTrigger).
@@ -859,7 +942,11 @@ void DSTouchOscilloscope::BeginAcquisition()
 
 			{
 				size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
-				m_triggerLevelRestored = false;
+
+				// The real level lives outside the parameter cache: while the sentinel is
+				// programmed the instrument reports the sentinel back, and a refresh in the middle
+				// of that window would otherwise overwrite the level we still have to restore.
+				m_sentinelActive = true;
 				SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
 					(unsigned long long)ch, 245ULL);
 			}
@@ -883,14 +970,22 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_stopSent = false;
 	m_delayMs = ComputeDelayMs();
 	m_lastUploadRequestMs = 0;
+	m_lastRestoreMs = 0;
 }
 
 void DSTouchOscilloscope::RestoreTriggerLevel()
 {
 	size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
 	SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
-		(unsigned long long)ch, (unsigned long long)m_params.channels[ch].triggerLevelCode);
-	m_triggerLevelRestored = true;
+		(unsigned long long)ch, (unsigned long long)m_triggerLevelCode);
+	m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
+	m_sentinelActive = false;
+	m_lastRestoreMs = DSTouchTransport::now_ms();
+
+	// The scope cannot have finished capturing before one capture time has passed. Asking earlier
+	// only makes it pop up "system busy" on its own screen.
+	m_firstPollMs = m_lastRestoreMs +
+		(uint64_t)llround(CaptureTimeSeconds() * 1000.0) + 200;
 }
 
 void DSTouchOscilloscope::Start()
@@ -932,6 +1027,11 @@ void DSTouchOscilloscope::Stop()
 		return;
 	if(!m_triggerArmed && (m_captureStartMs == 0))
 		return;
+
+	// Put the real level back before stopping, otherwise the scope stays armed with the sentinel
+	// and will not trigger again until something rewrites it.
+	if(m_sentinelActive)
+		RestoreTriggerLevel();
 
 	SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_stopSent = true;

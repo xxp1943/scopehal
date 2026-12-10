@@ -216,11 +216,21 @@ protected:
 	///@brief Delay between RUN and STOP for the cycle in progress
 	uint64_t m_delayMs;
 
-	///@brief True once the real trigger level has been restored after the relay settled
-	bool m_triggerLevelRestored;
+	///@brief The trigger level the user asked for, in ADC codes. Kept out of the parameter cache
+	/// so that reading the arming sentinel back from the instrument cannot destroy it.
+	uint16_t m_triggerLevelCode;
+
+	///@brief True while the arming sentinel is programmed instead of the real trigger level
+	bool m_sentinelActive;
 
 	///@brief Time of the last cmd=13 upload request while waiting for the trigger
 	uint64_t m_lastUploadRequestMs;
+
+	///@brief Time the real trigger level was last (re)sent while waiting for the trigger
+	uint64_t m_lastRestoreMs;
+
+	///@brief Earliest time to ask for the waveform: not before the trigger can have captured
+	uint64_t m_firstPollMs;
 
 	///@brief Requested vertical range per channel, in volts at the probe tip
 
