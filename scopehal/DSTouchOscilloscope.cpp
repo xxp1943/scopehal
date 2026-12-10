@@ -171,9 +171,22 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 
 DSTouchOscilloscope::~DSTouchOscilloscope()
 {
+	if(!m_tr || !m_tr->IsConnected())
+		return;
+
+	// Stop the instrument and let the final upload finish. If we just log out while a transfer is
+	// in flight the module stops getting ACKs, retries a few times and then reports a wireless
+	// transfer error on the scope.
+	if(!m_tr->IsTransferActive())
+		SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+
+	// A 200 kSa frame takes a couple of seconds on this link; give it enough time to finish
+	// rather than tearing down the session mid transfer.
+	m_tr->Drain(5000);
+
 	// Leave the instrument in local (panel) mode
-	if(m_tr && m_tr->IsConnected())
-		SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 0ULL);
+	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 0ULL);
+	m_tr->Drain(300);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

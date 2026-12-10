@@ -141,8 +141,19 @@ public:
 	 */
 	void Poll();
 
+	/**
+		@brief Service the socket until no waveform transfer is in flight (or the timeout expires)
+
+		Used at shutdown so the module doesn't give up on an unacknowledged transfer and report a
+		wireless transfer error on the instrument.
+	 */
+	void Drain(unsigned int maxMs);
+
 	///@brief True if at least one complete waveform frame is queued
 	bool HasFrame();
+
+	///@brief True while a waveform transfer is being received
+	bool IsTransferActive();
 
 	/**
 		@brief Pop the oldest complete waveform frame
