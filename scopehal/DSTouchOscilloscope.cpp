@@ -835,15 +835,13 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
 		return (uint64_t)llround(ts * 2000.0 + (double)SETTLE_MS);
 
+	// Auto and force: free running, stop after one capture time
 	if(ts <= 0.2)
 		return (uint64_t)llround(ts * 2000.0 + (double)SETTLE_MS);
 
 	// Slow captures are stopped slightly before the memory is full to keep the update rate
-	// usable; the frame is then partial. Never go below the settling time.
-	double delay = ts * 1900.0;
-	if(delay < (double)SETTLE_MS)
-		delay = (double)SETTLE_MS;
-	return (uint64_t)llround(delay);
+	// usable; the frame is then partial. The larger window already covers the relay settling.
+	return (uint64_t)llround(ts * 1900.0);
 }
 
 void DSTouchOscilloscope::BeginAcquisition()
