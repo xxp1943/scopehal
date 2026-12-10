@@ -177,6 +177,9 @@ public:
 	bool IsExitRequested()
 	{ return m_exitRequested; }
 
+	///@brief True if the last transfer was aborted by the instrument; clears the flag
+	bool ConsumeTransferError();
+
 	void ClearExitRequest()
 	{ m_exitRequested = false; }
 
@@ -257,6 +260,9 @@ protected:
 
 	///@brief Set when the instrument asks us to leave sync mode
 	bool m_exitRequested;
+
+	///@brief Set when the instrument aborts a waveform transfer (user_cmd 9 or 10)
+	bool m_transferError;
 
 	std::string m_deviceName;
 	std::string m_fwVersion;

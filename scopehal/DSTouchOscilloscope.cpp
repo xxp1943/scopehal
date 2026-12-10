@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <thread>
@@ -115,7 +116,14 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
 	, m_lastFrameTime(0)
+	, m_holdoffOverrideMs(0)
 {
+	// Debug aid: DSTOUCH_HOLDOFF_MS lets us stretch the RUN to STOP delay to study whether the
+	// instrument pushes frames on its own when the scope signals a completed acquisition.
+	const char* holdoffEnv = getenv("DSTOUCH_HOLDOFF_MS");
+	if(holdoffEnv)
+		m_holdoffOverrideMs = strtoull(holdoffEnv, nullptr, 10);
+
 	if(!m_tr)
 	{
 		LogError("DSTouchOscilloscope: transport is not a DSTouchTransport\n");
@@ -565,6 +573,16 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(m_tr && m_tr->HasFrame())
 		return TRIGGER_MODE_TRIGGERED;
 
+	// The instrument aborted the transfer (or the scope cancelled it). Stop waiting immediately
+	// instead of sitting here until the 30 s timeout.
+	if(m_tr && m_tr->ConsumeTransferError())
+	{
+		LogWarning("DSTouchOscilloscope: waveform transfer aborted by the instrument\n");
+		m_triggerArmed = false;
+		m_stopSent = false;
+		return TRIGGER_MODE_STOP;
+	}
+
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
@@ -572,11 +590,13 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
-		uint64_t holdoff = 400;
+		uint64_t holdoff = 800;
+		if(m_holdoffOverrideMs)
+			holdoff = m_holdoffOverrideMs;
 		double windowMs = m_params.timeBasePs / 1e9;
 		holdoff += (uint64_t)(windowMs * 1000.0);
-		if(holdoff > 3000)
-			holdoff = 3000;
+		if(holdoff > 20000)
+			holdoff = 20000;
 
 		if((now - m_captureStartMs) >= holdoff)
 		{
@@ -588,8 +608,9 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		}
 	}
 
-	// Give up if the upload never starts (cable pulled, instrument busy, ...)
-	else if((now - m_captureStartMs) > 30000)
+	// Give up if the upload never starts. Retrying immediately just piles more RUN requests on a
+	// possibly wedged instrument, so stop and let the user restart.
+	else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
 	{
 		LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
 		m_triggerArmed = false;
@@ -714,7 +735,12 @@ bool DSTouchOscilloscope::AcquireData()
 	if(m_triggerOneShot || !m_continuous)
 		m_triggerArmed = false;
 	else
+	{
+		// Let the module finish acknowledging the frame we just consumed before we ask for another
+		// one; overlapping cycles make it abort the next transfer.
+		m_tr->Drain(250);
 		BeginAcquisition();
+	}
 
 	return true;
 }
