@@ -117,6 +117,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
 	, m_delayMs(0)
+	, m_lastUploadRequestMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -616,10 +617,22 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Single acquisition: the instrument never pushes a waveform on its own (verified: nothing
-	// arrives until a stop is requested) and a STOP sent before the trigger aborts the
-	// acquisition, so there is no way to wait for a real trigger over the current protocol.
-	// Fall back to stopping after one capture time.
+	// Single acquisition: wait for the trigger. A :Work:STOP sent before the trigger would abort
+	// the acquisition and a one-shot transfer request is not queued, but cmd=13 can be repeated
+	// while the instrument has nothing: it ignores the request until it has captured, then the
+	// next one delivers the waveform. Verified on hardware.
+	if(m_acqMode == ACQ_SINGLE)
+	{
+		uint64_t now = DSTouchTransport::now_ms();
+		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
+		{
+			m_tr->RequestUpload();
+			m_lastUploadRequestMs = now;
+		}
+		return TRIGGER_MODE_WAIT;
+	}
+
+	// Everything else: let the instrument run for the mode specific delay, then ask for the upload
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
@@ -853,6 +866,7 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_captureStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
 	m_delayMs = ComputeDelayMs();
+	m_lastUploadRequestMs = 0;
 }
 
 void DSTouchOscilloscope::Start()
