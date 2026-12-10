@@ -944,22 +944,36 @@ void DSTouchOscilloscope::BeginAcquisition()
 			// reset STOP also asks for the previous waveform, and that upload has to finish before
 			// we may arm again.
 			{
-				bool needReset = true;
+				bool needStop = true;
+				bool needDrain = false;
 				DSTouchTransport::Status status;
 				if(m_tr && m_tr->RequestStatus(status))
 				{
 					// Firmware before 1.2.0 reports no flags at all. Without them we cannot tell a
 					// healthy module from a wedged one, so keep resetting every cycle.
-					needReset = !status.controlMode || status.waitingConfirm || status.running;
-					if(needReset)
-						LogDebug("DSTouchOscilloscope: resetting instrument (running=%u, waiting=%u)\n",
-							status.running ? 1u : 0u, status.waitingConfirm ? 1u : 0u);
+					// A stuck confirm needs a STOP: RUN never reached the scope and nothing else
+					// clears that state.
+					needStop = !status.controlMode || status.waitingConfirm;
+
+					// The scope stops by itself after a single capture but the module does not
+					// notice, so RUNNING is often stale. It still means the previous cycle may be
+					// finishing its acknowledgements, and starting a RUN on top of that makes the
+					// scope abort the new transfer. A drain is enough and costs nothing when idle.
+					needDrain = status.running;
+
+					if(needStop)
+						LogDebug("DSTouchOscilloscope: resetting instrument (waiting=%u)\n",
+							status.waitingConfirm ? 1u : 0u);
 				}
 
-				if(needReset && m_tr)
+				if(m_tr && (needStop || needDrain))
 				{
-					SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
-					m_tr->Drain(1500);
+					if(needStop)
+						SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+
+					// A STOP also asks for the previous waveform; either way that transfer has to
+					// finish before we arm again. Throw the stale capture away.
+					m_tr->Drain(needStop ? 1500 : 800);
 					DSTouchTransport::Frame stale;
 					while(m_tr->TakeFrame(stale))
 					{

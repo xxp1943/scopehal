@@ -733,6 +733,25 @@ void DSTouchTransport::OnPacket(const uint8_t* data, size_t len)
 		return;
 	}
 
+	if(cmd == CMD_GET_STATUS)
+	{
+		// The module answers the status query directly, without the reliable framing used for
+		// parameters and waveforms, so it never reaches OnBusiness().
+		m_lastRxMs = now_ms();
+		if(len >= 8)
+		{
+			m_status.ready        = data[2] != 0;
+			m_status.transferring = data[3] != 0;
+			m_status.transferSize = rd32(data + 4);
+			m_status.rawState     = (len >= 9) ? data[8] : 0;
+			m_status.running        = (m_status.rawState & 0x01) != 0;
+			m_status.waitingConfirm = (m_status.rawState & 0x02) != 0;
+			m_status.controlMode    = (m_status.rawState & 0x04) != 0;
+			m_haveStatus = true;
+		}
+		return;
+	}
+
 	if(cmd == CMD_INDEX_PACKET)
 	{
 		if(len < 10)
@@ -774,22 +793,6 @@ void DSTouchTransport::OnBusiness(
 			}
 			else
 				LogWarning("DSTouchTransport: short parameter block (%zu bytes)\n", len);
-			break;
-
-		case CMD_GET_STATUS:
-			if(len >= 8)
-			{
-				m_status.ready        = payload[2] != 0;
-				m_status.transferring = payload[3] != 0;
-				m_status.transferSize = rd32(payload + 4);
-				m_status.rawState     = (len >= 9) ? payload[8] : 0;
-				m_status.running        = (m_status.rawState & 0x01) != 0;
-				m_status.waitingConfirm = (m_status.rawState & 0x02) != 0;
-				m_status.controlMode    = (m_status.rawState & 0x04) != 0;
-				m_haveStatus = true;
-			}
-			else
-				LogWarning("DSTouchTransport: short status reply (%zu bytes)\n", len);
 			break;
 
 		case CMD_WAVE_HEAD:
