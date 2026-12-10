@@ -58,6 +58,16 @@ public:
 		MODEL_DS4T1012
 	};
 
+	///@brief Which acquisition cycle the trigger group asked for
+	enum AcqMode
+	{
+		ACQ_NONE,		//stopped
+		ACQ_NORMAL,		//native normal trigger, repeat
+		ACQ_AUTO,		//native auto trigger, repeat
+		ACQ_SINGLE,		//one normal-triggered acquisition
+		ACQ_FORCE		//immediate one-shot acquisition
+	};
+
 	//Device information
 	virtual unsigned int GetInstrumentTypes() const override;
 	virtual uint32_t GetInstrumentTypesForChannel(size_t i) const override;
@@ -160,6 +170,12 @@ protected:
 	///@brief Start one acquisition cycle (RUN) and arm our stop timer
 	void BeginAcquisition();
 
+	///@brief Time needed to fill the configured memory, in seconds
+	double CaptureTimeSeconds();
+
+	///@brief Delay between RUN and STOP for the current mode, in milliseconds
+	uint64_t ComputeDelayMs();
+
 	///@brief Timebase table for our model, in picoseconds per division
 	const uint64_t* TimebaseTable();
 
@@ -189,9 +205,13 @@ protected:
 	uint64_t m_triggerMargin;
 
 	///@brief Acquisition state
+	AcqMode m_acqMode;
 	bool m_continuous;
 	bool m_stopSent;
 	uint64_t m_captureStartMs;
+
+	///@brief Delay between RUN and STOP for the cycle in progress
+	uint64_t m_delayMs;
 
 	///@brief Time of the last frame, used for waveform timestamps
 	double m_lastFrameTime;
