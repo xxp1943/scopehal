@@ -155,6 +155,14 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	SendSCPI(":TRIGger:Mode 0x%llX", 0ULL);
 	SendSCPI(":TRIGger:Margin 0x%llX", m_triggerMargin);
 
+	// Our channels are voltage channels; make sure the instrument isn't left in current mode
+	// from a previous panel session, otherwise the scope shows uA/div and the scaling is wrong.
+	for(size_t i = 0; i < 2; i++)
+	{
+		SendSCPI(":PROBEunit 0x%llX,0x%llX", (unsigned long long)i, 0ULL);
+		m_params.channels[i].unit = 0;
+	}
+
 	// Make sure the trigger position is valid for the current depth / channel count.
 	// This must never be skipped: the module would compute an out of range percentage and the
 	// instrument would reject the entire configuration with 0xF5, leaving us reading stale data.
