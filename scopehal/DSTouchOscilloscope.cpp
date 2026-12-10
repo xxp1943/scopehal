@@ -122,6 +122,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_captureStartMs(0)
 	, m_delayMs(0)
 	, m_triggerLevelCode(127)
+	, m_triggerTypeCode(0)
 	, m_sentinelActive(false)
 	, m_lastUploadRequestMs(0)
 	, m_lastRestoreMs(0)
@@ -288,8 +289,9 @@ bool DSTouchOscilloscope::RefreshParams()
 		if(m_sentinelActive)
 		{
 			// The instrument is holding our arming sentinel; do not let it leak into the cached
-			// level, and do not let it overwrite the level we still have to restore.
+			// trigger settings, and do not let it overwrite what we still have to restore.
 			m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
+			m_params.trigType = m_triggerTypeCode;
 		}
 		else
 		{
@@ -302,8 +304,13 @@ bool DSTouchOscilloscope::RefreshParams()
 					"arming sentinel, using the channel offset instead\n",
 					m_params.channels[ch].triggerLevelCode);
 				m_params.channels[ch].triggerLevelCode = m_params.channels[ch].offsetCode;
+
+				// The sentinel also forces a falling edge with maximum hysteresis; go back to the
+				// driver defaults so the scope can trigger again.
+				m_params.trigType = 0;
 			}
 			m_triggerLevelCode = m_params.channels[ch].triggerLevelCode;
+			m_triggerTypeCode = m_params.trigType;
 		}
 	}
 
@@ -612,6 +619,7 @@ void DSTouchOscilloscope::PushTrigger()
 	m_params.trigType = (uint16_t)edge;
 	m_params.channels[ch].triggerLevelCode = code;
 	m_triggerLevelCode = code;
+	m_triggerTypeCode = (uint16_t)edge;
 }
 
 void DSTouchOscilloscope::PullTrigger()
@@ -668,6 +676,20 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		{
 			if((now - m_captureStartMs) >= SETTLE_MS)
 			{
+				// Check that RUN actually reached the scope. If the module is still waiting for the
+				// configuration confirm, the scope never started and waiting longer cannot produce
+				// a waveform: fail fast, the next cycle resets the module.
+				DSTouchTransport::Status status;
+				if(m_tr->RequestStatus(status) && status.waitingConfirm)
+				{
+					LogWarning("DSTouchOscilloscope: instrument never started (waiting for config "
+						"confirm)\n");
+					RestoreTriggerLevel();
+					m_triggerArmed = false;
+					m_stopSent = false;
+					return TRIGGER_MODE_STOP;
+				}
+
 				// The capture requested by the STOP at the start of the cycle may still be in
 				// flight. Wait for it to finish, then throw it away: nothing can have triggered
 				// yet, the sentinel is still armed.
@@ -916,26 +938,38 @@ void DSTouchOscilloscope::BeginAcquisition()
 	{
 		case ACQ_SINGLE:
 		case ACQ_NORMAL:
-			// Bring the instrument back to a known idle state first. If the previous cycle was
-			// left half done the module can still be waiting for a configuration confirm; while
-			// it waits it does not forward parameter writes, so the arming below would never
-			// reach the scope and the acquisition would hang until the timeout.
-			SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
-			if(m_tr)
+			// The module can be left waiting for the configuration confirm that RUN depends on.
+			// While it waits the scope is never started, so the acquisition would sit there until
+			// the timeout. Ask the module first and only pay for the reset when it is needed: the
+			// reset STOP also asks for the previous waveform, and that upload has to finish before
+			// we may arm again.
 			{
-				// That STOP also asks for the previous waveform. It has to finish before we arm
-				// again: a RUN that overlaps an upload makes the module abort the new transfer.
-				// Throw the stale capture away.
-				m_tr->Drain(1500);
-				DSTouchTransport::Frame stale;
-				while(m_tr->TakeFrame(stale))
+				bool needReset = true;
+				DSTouchTransport::Status status;
+				if(m_tr && m_tr->RequestStatus(status))
 				{
+					// Firmware before 1.2.0 reports no flags at all. Without them we cannot tell a
+					// healthy module from a wedged one, so keep resetting every cycle.
+					needReset = !status.controlMode || status.waitingConfirm || status.running;
+					if(needReset)
+						LogDebug("DSTouchOscilloscope: resetting instrument (running=%u, waiting=%u)\n",
+							status.running ? 1u : 0u, status.waitingConfirm ? 1u : 0u);
+				}
+
+				if(needReset && m_tr)
+				{
+					SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+					m_tr->Drain(1500);
+					DSTouchTransport::Frame stale;
+					while(m_tr->TakeFrame(stale))
+					{
+					}
 				}
 			}
 
 			// Single acquisition with a normal trigger. The scope closes a relay on RUN and the
-			// input needs ~200 ms to settle, so arm with an unreachable trigger level first and
-			// only drop to the real level once the relay has settled (see PollTrigger).
+			// input needs ~200 ms to settle, so arm with a trigger the signal cannot produce and
+			// only restore the real one once the relay has settled (see PollTrigger).
 			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
 			SendSCPI(":TRIGger:Mode 0x%llX", 1ULL);
 			m_params.collectMode = 1;
@@ -943,10 +977,15 @@ void DSTouchOscilloscope::BeginAcquisition()
 			{
 				size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
 
+				// Falling edge at the top of the scale with the largest hysteresis (0xF is the
+				// 4-bit maximum): the signal never goes above the level and then down through it,
+				// so no trigger can fire while the relay is settling.
 				// The real level lives outside the parameter cache: while the sentinel is
 				// programmed the instrument reports the sentinel back, and a refresh in the middle
 				// of that window would otherwise overwrite the level we still have to restore.
 				m_sentinelActive = true;
+				SendSCPI(":TRIGger:Type 0x%llX", 1ULL);
+				SendSCPI(":TRIGger:Margin 0x%llX", 0xFULL);
 				SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
 					(unsigned long long)ch, 245ULL);
 			}
@@ -976,8 +1015,14 @@ void DSTouchOscilloscope::BeginAcquisition()
 void DSTouchOscilloscope::RestoreTriggerLevel()
 {
 	size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
+
+	// Undo the arming sentinel in reverse order: the real edge type and hysteresis first, so the
+	// level is interpreted the way the user configured it.
+	SendSCPI(":TRIGger:Type 0x%llX", (unsigned long long)m_triggerTypeCode);
+	SendSCPI(":TRIGger:Margin 0x%llX", (unsigned long long)m_triggerMargin);
 	SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
 		(unsigned long long)ch, (unsigned long long)m_triggerLevelCode);
+
 	m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
 	m_sentinelActive = false;
 	m_lastRestoreMs = DSTouchTransport::now_ms();

@@ -220,6 +220,10 @@ protected:
 	/// so that reading the arming sentinel back from the instrument cannot destroy it.
 	uint16_t m_triggerLevelCode;
 
+	///@brief The trigger edge the user asked for (0 rising, 1 falling), kept out of the parameter
+	/// cache for the same reason as m_triggerLevelCode
+	uint16_t m_triggerTypeCode;
+
 	///@brief True while the arming sentinel is programmed instead of the real trigger level
 	bool m_sentinelActive;
 
