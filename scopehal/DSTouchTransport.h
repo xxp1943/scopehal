@@ -170,6 +170,31 @@ public:
 	 */
 	bool RequestParameters(Parameters& params, unsigned int timeoutMs = 3000);
 
+	/**
+		@brief State reported by the module's cmd=12 status reply
+
+		`running` and `waitingConfirm` come from the module's own state machine and are what the
+		driver needs to tell "armed and waiting for a trigger" from "RUN never took effect".
+	 */
+	struct Status
+	{
+		bool ready = false;				///< The scope has a waveform prepared for upload
+		bool transferring = false;		///< A waveform transfer is in progress
+		bool running = false;			///< The module thinks the scope is running
+		bool waitingConfirm = false;	///< Waiting for the scope's configuration confirm (0xF0)
+		bool controlMode = false;		///< The module is in control (sync) mode
+		uint32_t transferSize = 0;		///< Size the scope reported for the pending transfer
+		unsigned int rawState = 0;		///< Raw flag byte, for diagnostics
+	};
+
+	/**
+		@brief Ask for the module status and wait for the reply
+
+		Firmware 1.2.0 and newer report the state flags. Older firmware answers with the 8-byte
+		form, in which case only ready/transferring/transferSize are meaningful.
+	 */
+	bool RequestStatus(Status& status, unsigned int timeoutMs = 400);
+
 	///@brief Sends a SCPI command through the protocol's cmd=4 passthrough
 	bool SendSCPI(const std::string& text);
 
@@ -289,6 +314,10 @@ protected:
 	///@brief Parameter block most recently received
 	Parameters m_params;
 	bool m_haveParams;
+
+	///@brief Status reply most recently received
+	Status m_status;
+	bool m_haveStatus;
 
 	///@brief Frame currently being reassembled
 	bool m_inFrame;

@@ -76,6 +76,7 @@ static const uint16_t CMD_HEARTBEAT_ANSWER    = 104;
 static const uint16_t CMD_INDEX_PACKET        = 500;
 static const uint16_t CMD_DISCOVER            = 666;
 static const uint16_t CMD_UPLOAD_REQUEST      = 13;
+static const uint16_t CMD_GET_STATUS          = 12;
 
 static const uint64_t LOGIN_KEY = 0x18192A3B4C5D6FBBULL;
 
@@ -124,6 +125,7 @@ DSTouchTransport::DSTouchTransport(const string& args)
 	, m_exitRequested(false)
 	, m_transferError(false)
 	, m_haveParams(false)
+	, m_haveStatus(false)
 	, m_inFrame(false)
 {
 	// Parse "host[:port]"
@@ -483,6 +485,36 @@ bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeou
 	return false;
 }
 
+bool DSTouchTransport::RequestStatus(Status& status, unsigned int timeoutMs)
+{
+	{
+		lock_guard<recursive_mutex> lock(m_rxMutex);
+		if(!m_token)
+			return false;
+		m_haveStatus = false;
+	}
+
+	SendWithToken(CMD_GET_STATUS, nullptr, 0);
+
+	uint64_t start = now_ms();
+	while((now_ms() - start) < timeoutMs)
+	{
+		Poll();
+
+		lock_guard<recursive_mutex> lock(m_rxMutex);
+		if(m_haveStatus)
+		{
+			m_haveStatus = false;
+			status = m_status;
+			return true;
+		}
+
+		this_thread::sleep_for(chrono::milliseconds(1));
+	}
+
+	return false;
+}
+
 bool DSTouchTransport::HasFrame()
 {
 	lock_guard<recursive_mutex> lock(m_rxMutex);
@@ -742,6 +774,22 @@ void DSTouchTransport::OnBusiness(
 			}
 			else
 				LogWarning("DSTouchTransport: short parameter block (%zu bytes)\n", len);
+			break;
+
+		case CMD_GET_STATUS:
+			if(len >= 8)
+			{
+				m_status.ready        = payload[2] != 0;
+				m_status.transferring = payload[3] != 0;
+				m_status.transferSize = rd32(payload + 4);
+				m_status.rawState     = (len >= 9) ? payload[8] : 0;
+				m_status.running        = (m_status.rawState & 0x01) != 0;
+				m_status.waitingConfirm = (m_status.rawState & 0x02) != 0;
+				m_status.controlMode    = (m_status.rawState & 0x04) != 0;
+				m_haveStatus = true;
+			}
+			else
+				LogWarning("DSTouchTransport: short status reply (%zu bytes)\n", len);
 			break;
 
 		case CMD_WAVE_HEAD:
