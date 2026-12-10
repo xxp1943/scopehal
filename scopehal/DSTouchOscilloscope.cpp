@@ -616,14 +616,10 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Single acquisition: wait for the trigger without a timeout and without sending :Work:STOP.
-	// The instrument does not push the waveform by itself (verified on hardware: nothing arrives
-	// until a stop is requested, which matches the manual), so the user completes it by pressing
-	// Stop. Once they do, fall through to the normal timeout handling below.
-	if((m_acqMode == ACQ_SINGLE) && !m_stopSent)
-		return TRIGGER_MODE_WAIT;
-
-	// Everything else: let the instrument run for the mode specific delay, then ask for the upload
+	// Single acquisition: the instrument never pushes a waveform on its own (verified: nothing
+	// arrives until a stop is requested) and a STOP sent before the trigger aborts the
+	// acquisition, so there is no way to wait for a real trigger over the current protocol.
+	// Fall back to stopping after one capture time.
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
