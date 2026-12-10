@@ -365,6 +365,10 @@ bool DSTouchTransport::Connect()
 
 	LogDebug("DSTouchTransport: session token 0x%08X\n", m_token);
 
+	// A previous session may have died in the middle of a transfer; the module keeps its own
+	// state, but ours must not start out believing a frame is being assembled.
+	AbortTransfer();
+
 	// Fetch the initial parameter block
 	Parameters params;
 	if(RequestParameters(params, 3000))
@@ -533,6 +537,15 @@ bool DSTouchTransport::ConsumeTransferError()
 	bool ret = m_transferError;
 	m_transferError = false;
 	return ret;
+}
+
+void DSTouchTransport::AbortTransfer()
+{
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+	m_partialFrame = Frame();
+	m_inFrame = false;
+	m_seenSections.clear();
+	m_transferError = false;
 }
 
 void DSTouchTransport::Drain(unsigned int maxMs)
