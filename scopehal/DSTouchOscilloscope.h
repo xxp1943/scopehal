@@ -213,9 +213,6 @@ protected:
 	///@brief Delay between RUN and STOP for the cycle in progress
 	uint64_t m_delayMs;
 
-	///@brief Time of the last cmd=13 upload request (single/force polling)
-	uint64_t m_lastUploadRequestMs;
-
 	///@brief Requested vertical range per channel, in volts at the probe tip
 
 	//The instrument only accepts discrete vertical gain steps, but the UI zooms by multiplying
