@@ -551,7 +551,7 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
-		uint64_t holdoff = 200;
+		uint64_t holdoff = 400;
 		double windowMs = m_params.timeBasePs / 1e9;
 		holdoff += (uint64_t)(windowMs * 1000.0);
 		if(holdoff > 3000)
@@ -700,6 +700,13 @@ bool DSTouchOscilloscope::AcquireData()
 
 void DSTouchOscilloscope::BeginAcquisition()
 {
+	// The instrument only uploads after a *single* acquisition has finished and been stopped.
+	// In realtime (collect mode 0) it keeps running and refuses the transfer request, which the
+	// scope reports as a wireless transfer error. Continuous operation is emulated on our side by
+	// repeating single acquisitions.
+	SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
+	m_params.collectMode = 1;
+
 	SendSCPI(":Work:RUN 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_captureStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
@@ -718,7 +725,6 @@ void DSTouchOscilloscope::StartSingleTrigger()
 	m_continuous = false;
 	m_triggerOneShot = true;
 	m_triggerArmed = true;
-	SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
 	BeginAcquisition();
 }
 
