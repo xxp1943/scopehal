@@ -117,7 +117,6 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
 	, m_delayMs(0)
-	, m_lastUploadRequestMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -617,22 +616,10 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Single acquisition: wait for the trigger. A :Work:STOP sent before the trigger would abort
-	// the acquisition and a one-shot transfer request is not queued, but cmd=13 can be repeated
-	// while the instrument has nothing: it ignores the request until it has captured, then the
-	// next one delivers the waveform. Verified on hardware.
-	if(m_acqMode == ACQ_SINGLE)
-	{
-		uint64_t now = DSTouchTransport::now_ms();
-		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
-		{
-			m_tr->RequestUpload();
-			m_lastUploadRequestMs = now;
-		}
-		return TRIGGER_MODE_WAIT;
-	}
-
-	// Everything else: let the instrument run for the mode specific delay, then ask for the upload
+	// Single acquisition: the scope closes a relay when RUN starts and opens it on STOP, and the
+	// input needs roughly 200 ms to settle. A capture taken right after RUN (which is what the
+	// cmd=13 polling would give us) is distorted, and in single-collect mode there is no second
+	// chance. So wait the same capture time as a normal acquisition and then stop.
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
@@ -820,15 +807,23 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 
 	double ts = CaptureTimeSeconds();
 
-	// Normal and single: leave time for the trigger plus a full capture, then stop
-	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
-		return (uint64_t)llround(ts * 2000.0 + 500.0);
+	// The scope closes a relay when RUN starts and opens it on STOP; the input needs roughly
+	// 200 ms to settle, so every cycle waits at least this long before it captures anything.
+	// Capturing earlier would store a distorted input voltage.
+	static const double SETTLE_MS = 500.0;
 
-	// Auto and force: short captures get a generous margin, slow ones are stopped slightly
-	// before the memory is full so the update rate stays usable (the frame is then partial).
+	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
+		return (uint64_t)llround(ts * 2000.0 + SETTLE_MS);
+
 	if(ts <= 0.2)
-		return (uint64_t)llround(ts * 2000.0 + 500.0);
-	return (uint64_t)llround(ts * 1900.0);
+		return (uint64_t)llround(ts * 2000.0 + SETTLE_MS);
+
+	// Slow captures are stopped slightly before the memory is full to keep the update rate
+	// usable; the frame is then partial. Never go below the settling time.
+	double delay = ts * 1900.0;
+	if(delay < SETTLE_MS)
+		delay = SETTLE_MS;
+	return (uint64_t)llround(delay);
 }
 
 void DSTouchOscilloscope::BeginAcquisition()
@@ -866,7 +861,6 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_captureStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
 	m_delayMs = ComputeDelayMs();
-	m_lastUploadRequestMs = 0;
 }
 
 void DSTouchOscilloscope::Start()
