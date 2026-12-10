@@ -60,7 +60,7 @@ static const uint64_t DS4T1012_MAX_RATE = 1000000000ULL;
 
 ///@brief The scope closes a relay when RUN starts and opens it on STOP; the input needs roughly
 /// 200 ms to settle, so every acquisition waits at least this long before capturing anything.
-static const uint64_t SETTLE_MS = 400;
+static const uint64_t SETTLE_MS = 800;
 
 static const uint64_t TIMEBASE_252[] =
 {
