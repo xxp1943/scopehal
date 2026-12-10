@@ -474,12 +474,16 @@ bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeou
 	{
 		Poll();
 
-		lock_guard<recursive_mutex> lock(m_rxMutex);
-		if(m_haveParams)
+		// Do not sleep while holding the lock: the acquisition thread polls the same socket and
+		// must not be stalled by a waiting UI thread.
 		{
-			m_haveParams = false;
-			params = m_params;
-			return true;
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			if(m_haveParams)
+			{
+				m_haveParams = false;
+				params = m_params;
+				return true;
+			}
 		}
 
 		this_thread::sleep_for(chrono::milliseconds(1));
@@ -505,12 +509,14 @@ bool DSTouchTransport::RequestStatus(Status& status, unsigned int timeoutMs)
 	{
 		Poll();
 
-		lock_guard<recursive_mutex> lock(m_rxMutex);
-		if(m_haveStatus)
 		{
-			m_haveStatus = false;
-			status = m_status;
-			return true;
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			if(m_haveStatus)
+			{
+				m_haveStatus = false;
+				status = m_status;
+				return true;
+			}
 		}
 
 		this_thread::sleep_for(chrono::milliseconds(1));

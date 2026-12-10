@@ -643,6 +643,8 @@ void DSTouchOscilloscope::PullTrigger()
 
 Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	if(m_tr && m_tr->HasFrame())
 		return TRIGGER_MODE_TRIGGERED;
 
@@ -803,6 +805,8 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 
 bool DSTouchOscilloscope::AcquireData()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	DSTouchTransport::Frame frame;
 	if(!m_tr || !m_tr->TakeFrame(frame))
 		return false;
@@ -976,6 +980,8 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 
 void DSTouchOscilloscope::BeginAcquisition()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	// Stamp the cycle before anything else: PollTrigger runs on the acquisition thread and can be
 	// called while the UI thread is starting a new cycle, so it must not compare the hard deadline
 	// against the previous cycle's timestamps.
@@ -1114,6 +1120,8 @@ void DSTouchOscilloscope::RestoreTriggerLevel()
 
 void DSTouchOscilloscope::Start()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	// Normal trigger mode, repeat
 	if(m_triggerArmed && (m_acqMode == ACQ_NORMAL))
 		return;
@@ -1127,6 +1135,8 @@ void DSTouchOscilloscope::Start()
 
 void DSTouchOscilloscope::StartSingleTrigger()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	// Single acquisition: normal trigger, the instrument stops itself after the trigger
 	if(m_triggerArmed && (m_acqMode == ACQ_SINGLE))
 		return;
@@ -1140,6 +1150,8 @@ void DSTouchOscilloscope::StartSingleTrigger()
 
 void DSTouchOscilloscope::Stop()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	m_continuous = false;
 	m_acqMode = ACQ_NONE;
 
@@ -1167,6 +1179,8 @@ void DSTouchOscilloscope::Stop()
 
 void DSTouchOscilloscope::ForceTrigger()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	// Immediate one shot acquisition: auto trigger, run for one capture time, stop, display
 	if(m_triggerArmed && (m_acqMode == ACQ_FORCE))
 		return;
@@ -1187,6 +1201,8 @@ bool DSTouchOscilloscope::HasAutoTrigger()
 
 void DSTouchOscilloscope::StartAutoTrigger()
 {
+	lock_guard<recursive_mutex> lock(m_acqMutex);
+
 	// Auto trigger mode, repeat
 	if(m_triggerArmed && (m_acqMode == ACQ_AUTO))
 		return;
