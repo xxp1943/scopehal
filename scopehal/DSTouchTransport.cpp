@@ -75,6 +75,7 @@ static const uint16_t CMD_ACK                 = 103;
 static const uint16_t CMD_HEARTBEAT_ANSWER    = 104;
 static const uint16_t CMD_INDEX_PACKET        = 500;
 static const uint16_t CMD_DISCOVER            = 666;
+static const uint16_t CMD_UPLOAD_REQUEST      = 13;
 
 static const uint64_t LOGIN_KEY = 0x18192A3B4C5D6FBBULL;
 
@@ -426,8 +427,15 @@ bool DSTouchTransport::IsConnected()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Packet level API
 
-bool DSTouchTransport::SendSCPI(const string& text)
+void DSTouchTransport::RequestUpload()
 {
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+	if(!m_token)
+		return;
+	SendWithToken(CMD_UPLOAD_REQUEST, nullptr, 0);
+}
+
+bool DSTouchTransport::SendSCPI(const string& text){
 	lock_guard<recursive_mutex> lock(m_rxMutex);
 	if(!m_token)
 		return false;

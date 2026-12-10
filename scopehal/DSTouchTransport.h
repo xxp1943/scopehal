@@ -173,6 +173,14 @@ public:
 	///@brief Sends a SCPI command through the protocol's cmd=4 passthrough
 	bool SendSCPI(const std::string& text);
 
+	/**
+		@brief Asks the instrument to upload the waveform it currently has (cmd=13)
+
+		Unlike :Work:STOP this does not stop the acquisition, so it can be repeated while waiting
+		for a trigger; the instrument simply ignores it until it has data.
+	 */
+	void RequestUpload();
+
 	///@brief True if the instrument asked us to leave sync mode (user_cmd=11)
 	bool IsExitRequested()
 	{ return m_exitRequested; }
@@ -207,7 +215,6 @@ protected:
 
 	///@brief Send a 2 byte command plus our session token and a payload
 	void SendWithToken(uint16_t cmd, const uint8_t* payload, size_t len);
-
 	///@brief Process one received datagram
 	void OnPacket(const uint8_t* data, size_t len);
 
