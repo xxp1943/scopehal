@@ -672,6 +672,20 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	{
 		uint64_t now = DSTouchTransport::now_ms();
 
+		// Hard deadline, independent of whether a transfer looks active. If the link stalls, or the
+		// scope powers off in the middle of an upload, nothing ever clears that flag and we would
+		// sit here until the UI's own timeout.
+		if((now - m_captureStartMs) > (m_delayMs + 10000))
+		{
+			LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
+			if(m_tr)
+				m_tr->AbortTransfer();
+			RestoreTriggerLevel();
+			m_triggerArmed = false;
+			m_stopSent = false;
+			return TRIGGER_MODE_STOP;
+		}
+
 		if(m_sentinelActive)
 		{
 			if((now - m_captureStartMs) >= SETTLE_MS)
@@ -706,9 +720,10 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		}
 
 		// Only start asking once a capture can plausibly be finished: the scope rejects an upload
-		// request while it is still collecting and pops up "system busy" on its own screen, so
-		// wait for the level to be applied plus one capture time first.
-		if(now >= m_firstPollMs)
+		// request while it is still collecting and pops up "system busy" on its own screen, and
+		// that dialog then swallows every later request until someone touches the instrument. So
+		// wait generously for the level to be applied and the capture to finish.
+		if(!m_stopSent && (now >= m_firstPollMs))
 		{
 			// The module can drop a parameter written while it is still busy with the RUN
 			// configuration write. Re-sending the level is harmless, so repeat it until the
@@ -716,25 +731,46 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			if((now - m_lastRestoreMs) >= 1000)
 				RestoreTriggerLevel();
 
-			if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
+			if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 400))
 			{
 				m_tr->RequestUpload();
 				m_lastUploadRequestMs = now;
 			}
-			else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > (m_delayMs + 8000)))
+
+			// The trigger never fired. Stop and keep whatever the instrument has instead of
+			// leaving the user without a waveform (a STOP fetches the buffer as well).
+			else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > (m_delayMs + 6000)))
 			{
-				LogWarning("DSTouchOscilloscope: no trigger within the timeout, giving up\n");
-				RestoreTriggerLevel();
-				m_triggerArmed = false;
-				m_stopSent = false;
-				return TRIGGER_MODE_STOP;
+				LogWarning("DSTouchOscilloscope: trigger did not fire, stopping to collect\n");
+				SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+				m_stopSent = true;
+				m_captureStartMs = now;
 			}
+		}
+		else if(m_stopSent && !m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
+		{
+			LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
+			m_triggerArmed = false;
+			m_stopSent = false;
+			return TRIGGER_MODE_STOP;
 		}
 		return TRIGGER_MODE_WAIT;
 	}
 
 	// Auto and force: let the instrument run for the mode specific delay, then ask for the upload
 	uint64_t now = DSTouchTransport::now_ms();
+
+	// Same hard deadline as above: a stalled transfer must not hang the acquisition forever
+	if(!m_stopSent && ((now - m_captureStartMs) > (m_delayMs + 12000)))
+	{
+		LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
+		if(m_tr)
+			m_tr->AbortTransfer();
+		m_triggerArmed = false;
+		m_stopSent = false;
+		return TRIGGER_MODE_STOP;
+	}
+
 	if(!m_stopSent)
 	{
 		if((now - m_captureStartMs) >= m_delayMs)
@@ -1041,10 +1077,11 @@ void DSTouchOscilloscope::RestoreTriggerLevel()
 	m_sentinelActive = false;
 	m_lastRestoreMs = DSTouchTransport::now_ms();
 
-	// The scope cannot have finished capturing before one capture time has passed. Asking earlier
-	// only makes it pop up "system busy" on its own screen.
+	// The scope cannot have finished capturing before one capture time has passed, and an upload
+	// request that arrives while it is still busy pops a dialog that blocks all further requests
+	// until someone touches the instrument. Leave a generous margin on top of the capture time.
 	m_firstPollMs = m_lastRestoreMs +
-		(uint64_t)llround(CaptureTimeSeconds() * 1000.0) + 200;
+		(uint64_t)llround(CaptureTimeSeconds() * 1000.0) + 800;
 }
 
 void DSTouchOscilloscope::Start()

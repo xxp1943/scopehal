@@ -213,6 +213,14 @@ public:
 	///@brief True if the last transfer was aborted by the instrument; clears the flag
 	bool ConsumeTransferError();
 
+	/**
+		@brief Give up on the transfer in progress and forget its partial frame
+
+		Needed when the link stalls (Wi-Fi drop, or the scope powering off in the middle of an
+		upload): nothing else would ever clear the in-flight state.
+	 */
+	void AbortTransfer();
+
 	void ClearExitRequest()
 	{ m_exitRequested = false; }
 
