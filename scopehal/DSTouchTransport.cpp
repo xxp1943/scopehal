@@ -480,6 +480,36 @@ bool DSTouchTransport::HasFrame()
 	return !m_frames.empty();
 }
 
+bool DSTouchTransport::IsTransferActive()
+{
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+	return m_inFrame;
+}
+
+void DSTouchTransport::Drain(unsigned int maxMs)
+{
+	uint64_t start = now_ms();
+	int idleTicks = 0;
+
+	while((now_ms() - start) < maxMs)
+	{
+		bool busy;
+		{
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			busy = m_inFrame;
+		}
+
+		// ~200 ms without an in-flight frame means the transfer has finished (or never started)
+		if(busy)
+			idleTicks = 0;
+		else if(++idleTicks > 100)
+			break;
+
+		Poll();
+		this_thread::sleep_for(chrono::milliseconds(2));
+	}
+}
+
 bool DSTouchTransport::TakeFrame(Frame& frame)
 {
 	lock_guard<recursive_mutex> lock(m_rxMutex);
