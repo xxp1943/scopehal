@@ -546,8 +546,6 @@ bool DSTouchTransport::ValidateFrame(const Frame& frame)
 		return false;
 	}
 
-	if(frame.data.size() < frame.head.selectDepth)
-		return false;
 	if(frame.head.enabledChannels == 0)
 		return false;
 	return true;

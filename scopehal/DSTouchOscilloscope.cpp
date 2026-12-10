@@ -112,9 +112,11 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_maxSampleRate(DS4T252_MAX_RATE)
 	, m_tr(dynamic_cast<DSTouchTransport*>(transport))
 	, m_triggerMargin(9)
+	, m_acqMode(ACQ_NONE)
 	, m_continuous(false)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
+	, m_delayMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -586,19 +588,13 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Waiting for the instrument to finish the capture: give it one full window, then ask for the upload
+	// Single acquisition: the instrument does not push anything until the PC requests the
+	// transfer, so we still have to stop. Give it the normal-trigger capture time first so the
+	// user gets a real triggered acquisition rather than whatever was in the buffer.
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
-		uint64_t holdoff = 800;
-		if(m_holdoffOverrideMs)
-			holdoff = m_holdoffOverrideMs;
-		double windowMs = m_params.timeBasePs / 1e9;
-		holdoff += (uint64_t)(windowMs * 1000.0);
-		if(holdoff > 20000)
-			holdoff = 20000;
-
-		if((now - m_captureStartMs) >= holdoff)
+		if((now - m_captureStartMs) >= m_delayMs)
 		{
 			SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
 			m_stopSent = true;
@@ -637,10 +633,27 @@ bool DSTouchOscilloscope::AcquireData()
 	size_t nch = frame.head.enabledChannels;
 	if((nch == 0) || (nch > 2))
 		nch = 1;
-	uint64_t samplesPerChannel = totalDepth / nch;
+
+	(void)totalDepth;
+
+	// The transfer starts with a fixed prefix of stale data; the live capture is the tail.
+	// Slow timebases are stopped before the memory is full, so the capture can be shorter than
+	// the configured depth - use the size the instrument actually reported.
+	static const uint64_t WAVE_PREFIX_BYTES = 9986;
+	uint64_t captureBytes = frame.head.selectDepth;
+	if(frame.head.bytesNum > WAVE_PREFIX_BYTES)
+	{
+		uint64_t actual = frame.head.bytesNum - WAVE_PREFIX_BYTES;
+		if(actual < captureBytes)
+			captureBytes = actual;
+	}
+	if(captureBytes > frame.data.size())
+		captureBytes = frame.data.size();
+
+	uint64_t samplesPerChannel = captureBytes / nch;
 
 	// The transfer always starts with a fixed prefix of stale data; the live capture is the tail
-	size_t offset = frame.data.size() - (size_t)totalDepth;
+	size_t offset = frame.data.size() - (size_t)captureBytes;
 
 	// Sample rate: the header divider is updated asynchronously by the instrument, so sanity check
 	// it against the requested window and fall back to depth/window if they disagree.
@@ -731,41 +744,95 @@ bool DSTouchOscilloscope::AcquireData()
 
 	m_lastFrameTime = now;
 
-	// Continuous mode: start the next capture cycle, otherwise disarm
-	if(m_triggerOneShot || !m_continuous)
-		m_triggerArmed = false;
-	else
+	// Normal and auto repeat, single and force are one shot
+	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
 	{
 		// Let the module finish acknowledging the frame we just consumed before we ask for another
 		// one; overlapping cycles make it abort the next transfer.
 		m_tr->Drain(250);
 		BeginAcquisition();
 	}
+	else
+		m_triggerArmed = false;
 
 	return true;
 }
 
+double DSTouchOscilloscope::CaptureTimeSeconds()
+{
+	uint64_t perChannel = DepthPerChannel();
+	uint64_t rate = GetSampleRate();
+	if(!perChannel || !rate)
+		return 0.001;
+
+	double ts = (double)perChannel / (double)rate;
+	if(ts <= 0)
+		ts = 0.001;
+	return ts;
+}
+
+uint64_t DSTouchOscilloscope::ComputeDelayMs()
+{
+	if(m_holdoffOverrideMs)
+		return m_holdoffOverrideMs;
+
+	double ts = CaptureTimeSeconds();
+
+	// Normal and single: leave time for the trigger plus a full capture, then stop
+	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
+		return (uint64_t)llround(ts * 2000.0 + 500.0);
+
+	// Auto and force: short captures get a generous margin, slow ones are stopped slightly
+	// before the memory is full so the update rate stays usable (the frame is then partial).
+	if(ts <= 0.2)
+		return (uint64_t)llround(ts * 2000.0 + 500.0);
+	return (uint64_t)llround(ts * 1900.0);
+}
+
 void DSTouchOscilloscope::BeginAcquisition()
 {
-	// The instrument only uploads after a *single* acquisition has finished and been stopped.
-	// In realtime (collect mode 0) it keeps running and refuses the transfer request, which the
-	// scope reports as a wireless transfer error. Continuous operation is emulated on our side by
-	// repeating single acquisitions.
-	SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
-	m_params.collectMode = 1;
+	switch(m_acqMode)
+	{
+		case ACQ_SINGLE:
+			// one acquisition, normal trigger, the instrument stops by itself
+			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
+			SendSCPI(":TRIGger:Mode 0x%llX", 1ULL);
+			m_params.collectMode = 1;
+			break;
+
+		case ACQ_NORMAL:
+			// free running acquisition, but only capture on a real trigger
+			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 0ULL);
+			SendSCPI(":TRIGger:Mode 0x%llX", 1ULL);
+			m_params.collectMode = 0;
+			break;
+
+		case ACQ_AUTO:
+		case ACQ_FORCE:
+			// free running acquisition with the instrument's auto trigger
+			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 0ULL);
+			SendSCPI(":TRIGger:Mode 0x%llX", 0ULL);
+			m_params.collectMode = 0;
+			break;
+
+		case ACQ_NONE:
+		default:
+			break;
+	}
 
 	SendSCPI(":Work:RUN 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_captureStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
+	m_delayMs = ComputeDelayMs();
 }
 
 void DSTouchOscilloscope::Start()
 {
-	// ngscopeclient can call this more than once while the scope is already running; a second
-	// RUN would abort the acquisition in progress.
-	if(m_continuous && m_triggerArmed)
+	// Normal trigger mode, repeat
+	if(m_triggerArmed && (m_acqMode == ACQ_NORMAL))
 		return;
 
+	m_acqMode = ACQ_NORMAL;
 	m_continuous = true;
 	m_triggerOneShot = false;
 	m_triggerArmed = true;
@@ -774,9 +841,11 @@ void DSTouchOscilloscope::Start()
 
 void DSTouchOscilloscope::StartSingleTrigger()
 {
-	if(m_triggerArmed && m_triggerOneShot)
+	// Single acquisition: normal trigger, the instrument stops itself after the trigger
+	if(m_triggerArmed && (m_acqMode == ACQ_SINGLE))
 		return;
 
+	m_acqMode = ACQ_SINGLE;
 	m_continuous = false;
 	m_triggerOneShot = true;
 	m_triggerArmed = true;
@@ -786,10 +855,12 @@ void DSTouchOscilloscope::StartSingleTrigger()
 void DSTouchOscilloscope::Stop()
 {
 	m_continuous = false;
+	m_acqMode = ACQ_NONE;
 
-	// Only ask the instrument to stop once per cycle. Every :Work:STOP also requests a waveform
-	// upload, so a repeated Stop() (the UI and the trigger group both call it) would start
-	// overlapping transfers and make the instrument abort them.
+	// Ignore the request while a waveform is being transferred
+	if(m_tr && m_tr->IsTransferActive())
+		return;
+
 	if(m_stopSent)
 		return;
 	if(!m_triggerArmed && (m_captureStartMs == 0))
@@ -799,24 +870,21 @@ void DSTouchOscilloscope::Stop()
 	m_stopSent = true;
 	m_captureStartMs = DSTouchTransport::now_ms();
 
-	// Stay armed: the upload only starts once the instrument has been asked to stop, so the
-	// frame arrives after this call returns and must still be picked up by PollTrigger().
+	// Stay armed so the upload this STOP triggers is still collected and displayed
 	m_triggerArmed = true;
 }
 
 void DSTouchOscilloscope::ForceTrigger()
 {
-	m_triggerArmed = true;
-
-	// ngscopeclient calls this every 250 ms while its auto-trigger emulation is armed. Every
-	// :Work:STOP also requests an upload, so sending it repeatedly aborts the transfer that is
-	// already in progress.
-	if(m_stopSent)
+	// Immediate one shot acquisition: auto trigger, run for one capture time, stop, display
+	if(m_triggerArmed && (m_acqMode == ACQ_FORCE))
 		return;
 
-	SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
-	m_stopSent = true;
-	m_captureStartMs = DSTouchTransport::now_ms();
+	m_acqMode = ACQ_FORCE;
+	m_continuous = false;
+	m_triggerOneShot = true;
+	m_triggerArmed = true;
+	BeginAcquisition();
 }
 
 bool DSTouchOscilloscope::HasAutoTrigger()
@@ -828,7 +896,15 @@ bool DSTouchOscilloscope::HasAutoTrigger()
 
 void DSTouchOscilloscope::StartAutoTrigger()
 {
-	Start();
+	// Auto trigger mode, repeat
+	if(m_triggerArmed && (m_acqMode == ACQ_AUTO))
+		return;
+
+	m_acqMode = ACQ_AUTO;
+	m_continuous = true;
+	m_triggerOneShot = false;
+	m_triggerArmed = true;
+	BeginAcquisition();
 }
 
 bool DSTouchOscilloscope::IsTriggerArmed()
