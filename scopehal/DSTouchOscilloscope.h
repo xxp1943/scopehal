@@ -213,6 +213,15 @@ protected:
 	///@brief Delay between RUN and STOP for the cycle in progress
 	uint64_t m_delayMs;
 
+	///@brief Requested vertical range per channel, in volts at the probe tip
+
+	//The instrument only accepts discrete vertical gain steps, but the UI zooms by multiplying
+	//the current range by 0.9 per wheel tick. Reporting the quantized hardware value makes every
+	//tick snap back to the same step, so we track what the user asked for and only reprogram the
+	//hardware when the nearest available step changes.
+	float m_requestedRange[2];
+	bool m_requestedRangeValid[2];
+
 	///@brief Time of the last frame, used for waveform timestamps
 	double m_lastFrameTime;
 

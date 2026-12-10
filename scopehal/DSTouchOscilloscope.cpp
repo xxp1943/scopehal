@@ -120,6 +120,8 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
+	m_requestedRange[0] = m_requestedRange[1] = 0;
+	m_requestedRangeValid[0] = m_requestedRangeValid[1] = false;
 	// Debug aid: DSTOUCH_HOLDOFF_MS lets us stretch the RUN to STOP delay to study whether the
 	// instrument pushes frames on its own when the scope signals a completed acquisition.
 	const char* holdoffEnv = getenv("DSTOUCH_HOLDOFF_MS");
@@ -159,6 +161,15 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	m_model = m_model_name;
 	LogDebug("DSTouchOscilloscope: connected to %s, max sample rate %llu Sa/s\n",
 		m_model_name.c_str(), (unsigned long long)m_maxSampleRate);
+
+	// Seed the requested vertical range from the instrument's current settings
+	for(size_t i = 0; i < 2; i++)
+	{
+		double vdiv = m_params.channels[i].vdivUv / 1000000.0;
+		double atten = m_params.channels[i].ratio1000 / 1000.0;
+		m_requestedRange[i] = (float)(vdiv * atten * 8.0);
+		m_requestedRangeValid[i] = true;
+	}
 
 	// Take control of the instrument
 	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 1ULL);
@@ -375,6 +386,11 @@ void DSTouchOscilloscope::SetChannelAttenuation(size_t i, double atten)
 
 	SendSCPI(":PROBEfactor 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)ratio);
 	m_params.channels[i].ratio1000 = ratio;
+
+	// The range at the probe tip scales with the attenuation, keep the reported value consistent
+	double vdiv = m_params.channels[i].vdivUv / 1000000.0;
+	m_requestedRange[i] = (float)(vdiv * (ratio / 1000.0) * 8.0);
+	m_requestedRangeValid[i] = true;
 }
 
 unsigned int DSTouchOscilloscope::GetChannelBandwidthLimit(size_t i)
@@ -436,6 +452,9 @@ float DSTouchOscilloscope::GetChannelVoltageRange(size_t i, size_t /*stream*/)
 {
 	if(!IsValidChannel(i))
 		return 1;
+	if(m_requestedRangeValid[i])
+		return m_requestedRange[i];
+
 	double vdiv = m_params.channels[i].vdivUv / 1000000.0;
 	double atten = m_params.channels[i].ratio1000 / 1000.0;
 	return (float)(vdiv * atten * 8.0);
@@ -446,6 +465,11 @@ void DSTouchOscilloscope::SetChannelVoltageRange(size_t i, size_t /*stream*/, fl
 	if(!IsValidChannel(i) || (range <= 0))
 		return;
 
+	// Remember the exact value the UI asked for; GetChannelVoltageRange() returns it so that
+	// repeated zoom steps accumulate instead of snapping back to the discrete hardware step.
+	m_requestedRange[i] = range;
+	m_requestedRangeValid[i] = true;
+
 	double atten = m_params.channels[i].ratio1000 / 1000.0;
 	double vdiv = range / (8.0 * atten);
 	uint64_t uv = (uint64_t)llround(vdiv * 1000000.0);
@@ -455,6 +479,10 @@ void DSTouchOscilloscope::SetChannelVoltageRange(size_t i, size_t /*stream*/, fl
 		LogWarning("DSTouchOscilloscope: no vertical gain available for range %f V\n", range);
 		return;
 	}
+
+	// Only touch the instrument when the discrete step actually changes
+	if(sel == m_params.channels[i].vdivUv)
+		return;
 
 	SendSCPI(":ANALOG:CHANNEL:Vdiv 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)sel);
 	m_params.channels[i].vdivUv = sel;
@@ -588,9 +616,14 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Single acquisition: the instrument does not push anything until the PC requests the
-	// transfer, so we still have to stop. Give it the normal-trigger capture time first so the
-	// user gets a real triggered acquisition rather than whatever was in the buffer.
+	// Single acquisition: wait for the trigger without a timeout and without sending :Work:STOP.
+	// The instrument does not push the waveform by itself (verified on hardware: nothing arrives
+	// until a stop is requested, which matches the manual), so the user completes it by pressing
+	// Stop. Once they do, fall through to the normal timeout handling below.
+	if((m_acqMode == ACQ_SINGLE) && !m_stopSent)
+		return TRIGGER_MODE_WAIT;
+
+	// Everything else: let the instrument run for the mode specific delay, then ask for the upload
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
