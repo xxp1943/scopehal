@@ -120,6 +120,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_continuous(false)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
+	, m_cycleStartMs(0)
 	, m_delayMs(0)
 	, m_triggerLevelCode(127)
 	, m_triggerTypeCode(0)
@@ -675,8 +676,9 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		// Hard deadline, independent of whether a transfer looks active. If the link stalls, or the
 		// scope powers off in the middle of an upload, nothing ever clears that flag and we would
 		// sit here until the UI's own timeout.
-		if((now - m_captureStartMs) > (m_delayMs + 10000))
+		if((now - m_cycleStartMs) > (m_delayMs + 10000))
 		{
+			LogStatus("stalled");
 			LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
 			if(m_tr)
 				m_tr->AbortTransfer();
@@ -741,6 +743,7 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			// leaving the user without a waveform (a STOP fetches the buffer as well).
 			else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > (m_delayMs + 6000)))
 			{
+				LogStatus("trigger did not fire");
 				LogWarning("DSTouchOscilloscope: trigger did not fire, stopping to collect\n");
 				SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
 				m_stopSent = true;
@@ -749,6 +752,7 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		}
 		else if(m_stopSent && !m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
 		{
+			LogStatus("no upload after the stop");
 			LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
 			m_triggerArmed = false;
 			m_stopSent = false;
@@ -761,8 +765,9 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	uint64_t now = DSTouchTransport::now_ms();
 
 	// Same hard deadline as above: a stalled transfer must not hang the acquisition forever
-	if(!m_stopSent && ((now - m_captureStartMs) > (m_delayMs + 12000)))
+	if(!m_stopSent && ((now - m_cycleStartMs) > (m_delayMs + 12000)))
 	{
+		LogStatus("stalled");
 		LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
 		if(m_tr)
 			m_tr->AbortTransfer();
@@ -787,6 +792,7 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	// possibly wedged instrument, so stop and let the user restart.
 	else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
 	{
+		LogStatus("no upload after the stop");
 		LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
 		m_triggerArmed = false;
 		return TRIGGER_MODE_STOP;
@@ -970,6 +976,14 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 
 void DSTouchOscilloscope::BeginAcquisition()
 {
+	// Stamp the cycle before anything else: PollTrigger runs on the acquisition thread and can be
+	// called while the UI thread is starting a new cycle, so it must not compare the hard deadline
+	// against the previous cycle's timestamps.
+	m_cycleStartMs = DSTouchTransport::now_ms();
+	m_stopSent = false;
+	m_lastUploadRequestMs = 0;
+	m_lastRestoreMs = 0;
+
 	switch(m_acqMode)
 	{
 		case ACQ_SINGLE:
@@ -1060,6 +1074,20 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_delayMs = ComputeDelayMs();
 	m_lastUploadRequestMs = 0;
 	m_lastRestoreMs = 0;
+}
+
+void DSTouchOscilloscope::LogStatus(const char* why)
+{
+	DSTouchTransport::Status st;
+	if(m_tr && m_tr->RequestStatus(st, 300))
+	{
+		LogWarning("DSTouchOscilloscope: %s (ready=%u transferring=%u running=%u waiting=%u "
+			"control=%u state=0x%02x)\n", why,
+			st.ready ? 1u : 0u, st.transferring ? 1u : 0u, st.running ? 1u : 0u,
+			st.waitingConfirm ? 1u : 0u, st.controlMode ? 1u : 0u, st.rawState);
+	}
+	else
+		LogWarning("DSTouchOscilloscope: %s (no status reply from the module)\n", why);
 }
 
 void DSTouchOscilloscope::RestoreTriggerLevel()

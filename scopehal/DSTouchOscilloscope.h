@@ -173,6 +173,9 @@ protected:
 	///@brief Restore the real trigger level after the relay has settled (normal/single)
 	void RestoreTriggerLevel();
 
+	///@brief Log why an acquisition gave up, together with the module's own status flags
+	void LogStatus(const char* why);
+
 	///@brief Time needed to fill the configured memory, in seconds
 	double CaptureTimeSeconds();
 
@@ -212,6 +215,13 @@ protected:
 	bool m_continuous;
 	bool m_stopSent;
 	uint64_t m_captureStartMs;
+
+	///@brief When the current acquisition cycle was requested (set before any SCPI is sent)
+
+	//m_captureStartMs is only valid once RUN has been sent, and PollTrigger can run concurrently
+	//on the acquisition thread while the UI thread starts a new cycle. The hard deadline must not
+	//compare against the previous cycle's timestamp, so it uses this one instead.
+	uint64_t m_cycleStartMs;
 
 	///@brief Delay between RUN and STOP for the cycle in progress
 	uint64_t m_delayMs;
