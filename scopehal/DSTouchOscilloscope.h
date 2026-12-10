@@ -193,6 +193,9 @@ protected:
 
 	///@brief Time of the last frame, used for waveform timestamps
 	double m_lastFrameTime;
+
+	///@brief Debug override for the RUN to STOP delay (0 = use the default); set via DSTOUCH_HOLDOFF_MS
+	uint64_t m_holdoffOverrideMs;
 };
 
 #endif

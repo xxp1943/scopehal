@@ -121,6 +121,7 @@ DSTouchTransport::DSTouchTransport(const string& args)
 	, m_lastAckMs(0)
 	, m_heartbeatReplies(0)
 	, m_exitRequested(false)
+	, m_transferError(false)
 	, m_haveParams(false)
 	, m_inFrame(false)
 {
@@ -486,6 +487,14 @@ bool DSTouchTransport::IsTransferActive()
 	return m_inFrame;
 }
 
+bool DSTouchTransport::ConsumeTransferError()
+{
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+	bool ret = m_transferError;
+	m_transferError = false;
+	return ret;
+}
+
 void DSTouchTransport::Drain(unsigned int maxMs)
 {
 	uint64_t start = now_ms();
@@ -776,6 +785,10 @@ void DSTouchTransport::OnBusiness(
 		case CMD_WAVE_END:
 			if(m_inFrame)
 			{
+				// Acknowledge the end packet right away so the module can finish its ACK wait
+				// before we start the next acquisition cycle.
+				FlushAcks();
+
 				// Keep a small backlog so the UI thread never starves, but don't grow without bound
 				while(m_frames.size() >= 2)
 					m_frames.pop_front();
@@ -791,12 +804,14 @@ void DSTouchTransport::OnBusiness(
 			LogWarning("DSTouchTransport: instrument reported a waveform transfer error\n");
 			m_partialFrame = Frame();
 			m_inFrame = false;
+			m_transferError = true;
 			break;
 
 		case CMD_WAVE_CANCEL:
 			LogDebug("DSTouchTransport: waveform transfer cancelled\n");
 			m_partialFrame = Frame();
 			m_inFrame = false;
+			m_transferError = true;
 			break;
 
 		case CMD_EXIT_CTRL_MODE:
