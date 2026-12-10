@@ -761,6 +761,11 @@ void DSTouchOscilloscope::BeginAcquisition()
 
 void DSTouchOscilloscope::Start()
 {
+	// ngscopeclient can call this more than once while the scope is already running; a second
+	// RUN would abort the acquisition in progress.
+	if(m_continuous && m_triggerArmed)
+		return;
+
 	m_continuous = true;
 	m_triggerOneShot = false;
 	m_triggerArmed = true;
@@ -769,6 +774,9 @@ void DSTouchOscilloscope::Start()
 
 void DSTouchOscilloscope::StartSingleTrigger()
 {
+	if(m_triggerArmed && m_triggerOneShot)
+		return;
+
 	m_continuous = false;
 	m_triggerOneShot = true;
 	m_triggerArmed = true;
@@ -778,20 +786,49 @@ void DSTouchOscilloscope::StartSingleTrigger()
 void DSTouchOscilloscope::Stop()
 {
 	m_continuous = false;
+
+	// Only ask the instrument to stop once per cycle. Every :Work:STOP also requests a waveform
+	// upload, so a repeated Stop() (the UI and the trigger group both call it) would start
+	// overlapping transfers and make the instrument abort them.
+	if(m_stopSent)
+		return;
+	if(!m_triggerArmed && (m_captureStartMs == 0))
+		return;
+
 	SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_stopSent = true;
+	m_captureStartMs = DSTouchTransport::now_ms();
 
 	// Stay armed: the upload only starts once the instrument has been asked to stop, so the
 	// frame arrives after this call returns and must still be picked up by PollTrigger().
-	if(m_captureStartMs == 0)
-		m_captureStartMs = DSTouchTransport::now_ms();
+	m_triggerArmed = true;
 }
 
 void DSTouchOscilloscope::ForceTrigger()
 {
 	m_triggerArmed = true;
+
+	// ngscopeclient calls this every 250 ms while its auto-trigger emulation is armed. Every
+	// :Work:STOP also requests an upload, so sending it repeatedly aborts the transfer that is
+	// already in progress.
+	if(m_stopSent)
+		return;
+
 	SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_stopSent = true;
+	m_captureStartMs = DSTouchTransport::now_ms();
+}
+
+bool DSTouchOscilloscope::HasAutoTrigger()
+{
+	// The instrument has a native auto trigger mode (":TRIGger:Mode 0"), so there is no need for
+	// ngscopeclient to emulate one by forcing a trigger every 250 ms.
+	return true;
+}
+
+void DSTouchOscilloscope::StartAutoTrigger()
+{
+	Start();
 }
 
 bool DSTouchOscilloscope::IsTriggerArmed()
