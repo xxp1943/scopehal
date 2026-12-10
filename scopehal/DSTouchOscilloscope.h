@@ -170,6 +170,9 @@ protected:
 	///@brief Start one acquisition cycle (RUN) and arm our stop timer
 	void BeginAcquisition();
 
+	///@brief Restore the real trigger level after the relay has settled (normal/single)
+	void RestoreTriggerLevel();
+
 	///@brief Time needed to fill the configured memory, in seconds
 	double CaptureTimeSeconds();
 
@@ -212,6 +215,12 @@ protected:
 
 	///@brief Delay between RUN and STOP for the cycle in progress
 	uint64_t m_delayMs;
+
+	///@brief True once the real trigger level has been restored after the relay settled
+	bool m_triggerLevelRestored;
+
+	///@brief Time of the last cmd=13 upload request while waiting for the trigger
+	uint64_t m_lastUploadRequestMs;
 
 	///@brief Requested vertical range per channel, in volts at the probe tip
 

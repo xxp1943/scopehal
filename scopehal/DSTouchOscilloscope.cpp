@@ -58,6 +58,10 @@ static const double ADC_CODES_PER_DIV   = 235.0 / 8.0;
 static const uint64_t DS4T252_MAX_RATE  = 200000000ULL;
 static const uint64_t DS4T1012_MAX_RATE = 1000000000ULL;
 
+///@brief The scope closes a relay when RUN starts and opens it on STOP; the input needs roughly
+/// 200 ms to settle, so every acquisition waits at least this long before capturing anything.
+static const uint64_t SETTLE_MS = 400;
+
 static const uint64_t TIMEBASE_252[] =
 {
 	5000ULL, 10000ULL, 20000ULL, 50000ULL, 100000ULL, 200000ULL, 500000ULL,
@@ -117,6 +121,8 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
 	, m_delayMs(0)
+	, m_triggerLevelRestored(false)
+	, m_lastUploadRequestMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -616,10 +622,29 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 	if(!m_triggerArmed)
 		return TRIGGER_MODE_STOP;
 
-	// Single acquisition: the scope closes a relay when RUN starts and opens it on STOP, and the
-	// input needs roughly 200 ms to settle. A capture taken right after RUN (which is what the
-	// cmd=13 polling would give us) is distorted, and in single-collect mode there is no second
-	// chance. So wait the same capture time as a normal acquisition and then stop.
+	// Normal and single: the instrument is armed with an unreachable trigger level so it cannot
+	// capture while the relay is still settling. Drop to the real level once it has settled,
+	// then poll for the upload; the scope answers as soon as the trigger has fired.
+	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
+	{
+		uint64_t now = DSTouchTransport::now_ms();
+
+		if(!m_triggerLevelRestored)
+		{
+			if((now - m_captureStartMs) >= SETTLE_MS)
+				RestoreTriggerLevel();
+			return TRIGGER_MODE_WAIT;
+		}
+
+		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 300))
+		{
+			m_tr->RequestUpload();
+			m_lastUploadRequestMs = now;
+		}
+		return TRIGGER_MODE_WAIT;
+	}
+
+	// Auto and force: let the instrument run for the mode specific delay, then ask for the upload
 	uint64_t now = DSTouchTransport::now_ms();
 	if(!m_stopSent)
 	{
@@ -807,22 +832,17 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 
 	double ts = CaptureTimeSeconds();
 
-	// The scope closes a relay when RUN starts and opens it on STOP; the input needs roughly
-	// 200 ms to settle, so every cycle waits at least this long before it captures anything.
-	// Capturing earlier would store a distorted input voltage.
-	static const double SETTLE_MS = 500.0;
-
 	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
-		return (uint64_t)llround(ts * 2000.0 + SETTLE_MS);
+		return (uint64_t)llround(ts * 2000.0 + (double)SETTLE_MS);
 
 	if(ts <= 0.2)
-		return (uint64_t)llround(ts * 2000.0 + SETTLE_MS);
+		return (uint64_t)llround(ts * 2000.0 + (double)SETTLE_MS);
 
 	// Slow captures are stopped slightly before the memory is full to keep the update rate
 	// usable; the frame is then partial. Never go below the settling time.
 	double delay = ts * 1900.0;
-	if(delay < SETTLE_MS)
-		delay = SETTLE_MS;
+	if(delay < (double)SETTLE_MS)
+		delay = (double)SETTLE_MS;
 	return (uint64_t)llround(delay);
 }
 
@@ -831,17 +851,20 @@ void DSTouchOscilloscope::BeginAcquisition()
 	switch(m_acqMode)
 	{
 		case ACQ_SINGLE:
-			// one acquisition, normal trigger, the instrument stops by itself
+		case ACQ_NORMAL:
+			// Single acquisition with a normal trigger. The scope closes a relay on RUN and the
+			// input needs ~200 ms to settle, so arm with an unreachable trigger level first and
+			// only drop to the real level once the relay has settled (see PollTrigger).
 			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 1ULL);
 			SendSCPI(":TRIGger:Mode 0x%llX", 1ULL);
 			m_params.collectMode = 1;
-			break;
 
-		case ACQ_NORMAL:
-			// free running acquisition, but only capture on a real trigger
-			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 0ULL);
-			SendSCPI(":TRIGger:Mode 0x%llX", 1ULL);
-			m_params.collectMode = 0;
+			{
+				size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
+				m_triggerLevelRestored = false;
+				SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
+					(unsigned long long)ch, 245ULL);
+			}
 			break;
 
 		case ACQ_AUTO:
@@ -861,6 +884,15 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_captureStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
 	m_delayMs = ComputeDelayMs();
+	m_lastUploadRequestMs = 0;
+}
+
+void DSTouchOscilloscope::RestoreTriggerLevel()
+{
+	size_t ch = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
+	SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
+		(unsigned long long)ch, (unsigned long long)m_params.channels[ch].triggerLevelCode);
+	m_triggerLevelRestored = true;
 }
 
 void DSTouchOscilloscope::Start()
