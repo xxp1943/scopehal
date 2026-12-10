@@ -39,6 +39,8 @@
 #include "SCPIInstrument.h"
 #include "DSTouchTransport.h"
 
+#include <mutex>
+
 /**
 	@brief DSTouch (Pushi) DS4T252 / DS4T1012 handheld oscilloscope, reached through its Wi-Fi module
  */
@@ -206,6 +208,16 @@ protected:
 
 	///@brief Transport, cast to our concrete type
 	DSTouchTransport* m_tr;
+
+	///@brief Guards the whole acquisition state machine
+
+	//BeginAcquisition()/Start()/Stop() run on the UI thread while PollTrigger()/AcquireData() run on
+	//the acquisition thread, and they share the sentinel/arming state. Without this lock the
+	//acquisition thread can restore the real trigger level in the window between
+	//"m_sentinelActive = true" and the sentinel SCPIs actually going out, after which the sentinel
+	//overwrites the real level again and the instrument stays armed with an unreachable trigger.
+	//Recursive because AcquireData() re-arms by calling BeginAcquisition().
+	std::recursive_mutex m_acqMutex;
 
 	///@brief Trigger hysteresis step (0..15), matches the instrument's own UI
 	uint64_t m_triggerMargin;
