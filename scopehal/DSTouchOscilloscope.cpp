@@ -62,6 +62,9 @@ static const uint64_t DS4T1012_MAX_RATE = 1000000000ULL;
 /// 200 ms to settle, so every acquisition waits at least this long before capturing anything.
 static const uint64_t SETTLE_MS = 1000;
 
+///@brief How often the waveform is requested while waiting for the trigger to fire
+static const uint64_t UPLOAD_POLL_MS = 250;
+
 static const uint64_t TIMEBASE_252[] =
 {
 	5000ULL, 10000ULL, 20000ULL, 50000ULL, 100000ULL, 200000ULL, 500000ULL,
@@ -117,9 +120,10 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_tr(dynamic_cast<DSTouchTransport*>(transport))
 	, m_triggerMargin(9)
 	, m_acqMode(ACQ_NONE)
-	, m_continuous(false)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
+	, m_sessionActive(false)
+	, m_scopeStopped(false)
 	, m_cycleStartMs(0)
 	, m_delayMs(0)
 	, m_triggerLevelCode(127)
@@ -127,7 +131,6 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_sentinelActive(false)
 	, m_lastUploadRequestMs(0)
 	, m_lastRestoreMs(0)
-	, m_firstPollMs(0)
 	, m_lastFrameTime(0)
 	, m_holdoffOverrideMs(0)
 {
@@ -182,8 +185,9 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 		m_requestedRangeValid[i] = true;
 	}
 
-	// Take control of the instrument
-	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 1ULL);
+	// The instrument is not put into sync mode here: it is entered when the user starts sampling
+	// and left again as soon as sampling stops, so the panel stays usable while we are idle.
+	// Everything below is just parameter setup, which the module caches and applies at RUN.
 	SendSCPI(":TRIGger:Mode 0x%llX", 0ULL);
 	SendSCPI(":TRIGger:Margin 0x%llX", m_triggerMargin);
 
@@ -206,15 +210,18 @@ DSTouchOscilloscope::~DSTouchOscilloscope()
 	if(!m_tr || !m_tr->IsConnected())
 		return;
 
-	// Stop the instrument and let the final upload finish. If we just log out while a transfer is
-	// in flight the module stops getting ACKs, retries a few times and then reports a wireless
-	// transfer error on the scope.
-	if(!m_tr->IsTransferActive())
-		SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
+	// Never leave the panel armed with the arming sentinel (an unreachable trigger level)
+	if(m_sentinelActive)
+		RestoreTriggerLevel();
 
-	// A 200 kSa frame takes a couple of seconds on this link; give it enough time to finish
-	// rather than tearing down the session mid transfer.
-	m_tr->Drain(5000);
+	// Stop without asking for an upload we would have to receive and throw away
+	if(m_sessionActive)
+		SendSCPI(":Work:STOPONLY");
+
+	// If a transfer is still in flight, let it finish: dropping the session mid transfer makes
+	// the module retry, give up and report a wireless transfer error on the scope.
+	if(m_tr->IsTransferActive())
+		m_tr->Drain(5000);
 
 	// Leave the instrument in local (panel) mode
 	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 0ULL);
@@ -645,18 +652,27 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 {
 	lock_guard<recursive_mutex> lock(m_acqMutex);
 
-	if(m_tr && m_tr->HasFrame())
+	if(!m_tr)
+		return TRIGGER_MODE_STOP;
+
+	if(m_tr->HasFrame())
 		return TRIGGER_MODE_TRIGGERED;
 
-	// The instrument aborted the transfer (or the scope cancelled it). Stop waiting immediately
-	// instead of sitting here until the 30 s timeout.
+	// The instrument asked to leave sync mode (power button on the scope). Do not fight it:
+	// drop the session and wait for the user to start sampling again.
+	if(m_tr && m_tr->IsExitRequested())
+	{
+		m_tr->ClearExitRequest();
+		LogWarning("DSTouchOscilloscope: instrument left sync mode, stopping acquisition\n");
+		EndSession(false);
+		return TRIGGER_MODE_STOP;
+	}
+
+	// The instrument aborted the transfer (or the scope cancelled it)
 	if(m_tr && m_tr->ConsumeTransferError())
 	{
 		LogWarning("DSTouchOscilloscope: waveform transfer aborted by the instrument\n");
-		if(m_sentinelActive)
-			RestoreTriggerLevel();
-		m_triggerArmed = false;
-		m_stopSent = false;
+		EndSession(true);
 		return TRIGGER_MODE_STOP;
 	}
 
@@ -668,52 +684,40 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		return TRIGGER_MODE_STOP;
 	}
 
-	// Normal and single: the instrument is armed with an unreachable trigger level so it cannot
-	// capture while the relay is still settling. Drop to the real level once it has settled,
-	// then poll for the upload; the scope answers as soon as the trigger has fired.
-	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
+	// Nothing can arrive any more if the link is gone
+	if(m_tr && !m_tr->IsConnected())
 	{
-		uint64_t now = DSTouchTransport::now_ms();
+		LogWarning("DSTouchOscilloscope: link lost, stopping acquisition\n");
+		EndSession(false);
+		return TRIGGER_MODE_STOP;
+	}
 
-		// Hard deadline, independent of whether a transfer looks active. If the link stalls, or the
-		// scope powers off in the middle of an upload, nothing ever clears that flag and we would
-		// sit here until the UI's own timeout.
-		if((now - m_cycleStartMs) > (m_delayMs + 10000))
+	uint64_t now = DSTouchTransport::now_ms();
+
+	// Stopped by the user: the STOP already asked for the current waveform, wait for it
+	if(m_acqMode == ACQ_NONE)
+	{
+		// Nothing in flight and nothing arrived: give up instead of sitting here forever
+		if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
 		{
-			LogStatus("stalled");
-			LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
-			if(m_tr)
-				m_tr->AbortTransfer();
-			RestoreTriggerLevel();
-			m_triggerArmed = false;
-			m_stopSent = false;
+			LogStatus("no upload after the stop");
+			EndSession(true);
 			return TRIGGER_MODE_STOP;
 		}
+		return TRIGGER_MODE_WAIT;
+	}
 
+	// Normal and single: a single acquisition with a normal trigger. The scope closes a relay on
+	// RUN, so it is armed on an unreachable level until the input has settled; after that the real
+	// level is restored and the waveform is polled for. There is no timeout: normal mode simply
+	// keeps waiting for the trigger, and the user can stop at any time.
+	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE))
+	{
 		if(m_sentinelActive)
 		{
 			if((now - m_captureStartMs) >= SETTLE_MS)
 			{
-				// Check that RUN actually reached the scope. If the module is still waiting for the
-				// configuration confirm, the scope never started and waiting longer cannot produce
-				// a waveform: fail fast, the next cycle resets the module.
-				DSTouchTransport::Status status;
-				if(m_tr->RequestStatus(status) && status.waitingConfirm)
-				{
-					LogWarning("DSTouchOscilloscope: instrument never started (waiting for config "
-						"confirm)\n");
-					RestoreTriggerLevel();
-					m_triggerArmed = false;
-					m_stopSent = false;
-					return TRIGGER_MODE_STOP;
-				}
-
-				// The capture requested by the STOP at the start of the cycle may still be in
-				// flight. Wait for it to finish, then throw it away: nothing can have triggered
-				// yet, the sentinel is still armed.
-				if(m_tr->IsTransferActive() && ((now - m_captureStartMs) < (SETTLE_MS + 3000)))
-					return TRIGGER_MODE_WAIT;
-
+				// Throw away anything that arrived before the real level was armed
 				DSTouchTransport::Frame stale;
 				while(m_tr->TakeFrame(stale))
 				{
@@ -723,58 +727,33 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			return TRIGGER_MODE_WAIT;
 		}
 
-		// Only start asking once a capture can plausibly be finished: the scope rejects an upload
-		// request while it is still collecting and pops up "system busy" on its own screen, and
-		// that dialog then swallows every later request until someone touches the instrument. So
-		// wait generously for the level to be applied and the capture to finish.
-		if(!m_stopSent && (now >= m_firstPollMs))
+		// Asking for the waveform while the scope is still collecting is ignored by the module
+		// and pops a "system busy" note on the scope; it does not disturb sampling, so keep asking
+		// until a frame comes back. That is the only reliable way to notice a completed capture,
+		// because the instrument never reports one on its own. Never ask while a transfer is
+		// already coming in.
+		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= UPLOAD_POLL_MS))
 		{
 			// The module can drop a parameter written while it is still busy with the RUN
-			// configuration write. Re-sending the level is harmless, so repeat it until the
-			// waveform arrives.
+			// configuration write. Re-sending the level is harmless, so repeat it while waiting.
 			if((now - m_lastRestoreMs) >= 1000)
 				RestoreTriggerLevel();
 
-			if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= 400))
-			{
-				m_tr->RequestUpload();
-				m_lastUploadRequestMs = now;
-			}
+			SendSCPI(":Work:REQWAVE");
+			m_lastUploadRequestMs = now;
+		}
 
-			// The trigger never fired. Stop and keep whatever the instrument has instead of
-			// leaving the user without a waveform (a STOP fetches the buffer as well).
-			else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > (m_delayMs + 6000)))
-			{
-				LogStatus("trigger did not fire");
-				LogWarning("DSTouchOscilloscope: trigger did not fire, stopping to collect\n");
-				SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
-				m_stopSent = true;
-				m_captureStartMs = now;
-			}
-		}
-		else if(m_stopSent && !m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
-		{
-			LogStatus("no upload after the stop");
-			LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
-			m_triggerArmed = false;
-			m_stopSent = false;
-			return TRIGGER_MODE_STOP;
-		}
 		return TRIGGER_MODE_WAIT;
 	}
 
-	// Auto and force: let the instrument run for the mode specific delay, then ask for the upload
-	uint64_t now = DSTouchTransport::now_ms();
-
-	// Same hard deadline as above: a stalled transfer must not hang the acquisition forever
+	// Auto and force: let the instrument run for the mode specific delay, then stop it
+	// (":Work:STOP" stops and requests the upload in one go)
 	if(!m_stopSent && ((now - m_cycleStartMs) > (m_delayMs + 12000)))
 	{
 		LogStatus("stalled");
-		LogWarning("DSTouchOscilloscope: acquisition stalled, giving up\n");
 		if(m_tr)
 			m_tr->AbortTransfer();
-		m_triggerArmed = false;
-		m_stopSent = false;
+		EndSession(true);
 		return TRIGGER_MODE_STOP;
 	}
 
@@ -789,14 +768,10 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			m_captureStartMs = now;
 		}
 	}
-
-	// Give up if the upload never starts. Retrying immediately just piles more RUN requests on a
-	// possibly wedged instrument, so stop and let the user restart.
 	else if(!m_tr->IsTransferActive() && ((now - m_captureStartMs) > 8000))
 	{
 		LogStatus("no upload after the stop");
-		LogWarning("DSTouchOscilloscope: timed out waiting for the waveform upload\n");
-		m_triggerArmed = false;
+		EndSession(true);
 		return TRIGGER_MODE_STOP;
 	}
 
@@ -815,6 +790,14 @@ bool DSTouchOscilloscope::AcquireData()
 	{
 		LogWarning("DSTouchOscilloscope: dropping malformed frame (%zu bytes, depth %llu)\n",
 			frame.data.size(), (unsigned long long)frame.head.selectDepth);
+
+		// The transfer did finish, so the scope is stopped; just move on to the next cycle
+		m_scopeStopped = true;
+		if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
+			BeginAcquisition();
+		else
+			EndSession(true);
+
 		return true;
 	}
 
@@ -933,15 +916,23 @@ bool DSTouchOscilloscope::AcquireData()
 
 	m_lastFrameTime = now;
 
-	// Normal and auto repeat, single and force are one shot
-	// Let the module finish acknowledging the frame we just consumed before we ask for another
-	// one; overlapping cycles make it abort the next transfer. This matters for every mode: the
-	// UI can start the next single/force acquisition as soon as this one is displayed.
-	m_tr->Drain(250);
+	// A completed single capture always leaves the scope stopped, so the next cycle can arm again
+	// without stopping or draining it first.
+	m_scopeStopped = true;
+
+	// Never re-arm on top of an exit request: the instrument already left sync mode
+	if(m_tr->IsExitRequested())
+	{
+		m_tr->ClearExitRequest();
+		EndSession(false);
+		return true;
+	}
+
+	// Normal and auto repeat; single, force and "user pressed stop" end the session
 	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
 		BeginAcquisition();
 	else
-		m_triggerArmed = false;
+		EndSession(true);
 
 	return true;
 }
@@ -978,65 +969,93 @@ uint64_t DSTouchOscilloscope::ComputeDelayMs()
 	return (uint64_t)llround(ts * 1900.0);
 }
 
+/**
+	@brief Enters sync mode and puts the instrument into a known stopped state
+
+	Called once when the user starts sampling. The stop is a STOPONLY on purpose: a normal
+	:Work:STOP also asks for the previous waveform, which we would have to receive and throw away.
+ */
+void DSTouchOscilloscope::BeginSession()
+{
+	if(!m_tr)
+		return;
+
+	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 1ULL);
+	SendSCPI(":Work:STOPONLY");
+
+	// Throw away anything that was already queued
+	DSTouchTransport::Frame stale;
+	while(m_tr->TakeFrame(stale))
+	{
+	}
+
+	m_sessionActive = true;
+	m_scopeStopped = true;
+	m_stopSent = false;
+}
+
+/**
+	@brief Leaves sync mode and forgets the session state
+
+	Restores the real trigger level first so the panel is never left armed with the unreachable
+	arming sentinel. sendExit is false when the instrument already asked us to leave sync mode:
+	there is no point (and no way) to talk to it in that case.
+ */
+void DSTouchOscilloscope::EndSession(bool sendExit)
+{
+	if(sendExit && m_sentinelActive)
+		RestoreTriggerLevel();
+
+	if(sendExit && m_sessionActive)
+		SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 0ULL);
+
+	m_sentinelActive = false;
+	m_sessionActive = false;
+	m_scopeStopped = false;
+	m_triggerArmed = false;
+	m_stopSent = false;
+
+	// Nothing is armed any more. Without this a late frame could trigger a re-arm in AcquireData()
+	// and quietly restart acquisition after the user (or the instrument) stopped it.
+	m_acqMode = ACQ_NONE;
+}
+
 void DSTouchOscilloscope::BeginAcquisition()
 {
 	lock_guard<recursive_mutex> lock(m_acqMutex);
 
+	if(!m_tr)
+		return;
+
 	// Stamp the cycle before anything else: PollTrigger runs on the acquisition thread and can be
-	// called while the UI thread is starting a new cycle, so it must not compare the hard deadline
-	// against the previous cycle's timestamps.
+	// called while the UI thread is starting a new cycle.
 	m_cycleStartMs = DSTouchTransport::now_ms();
 	m_stopSent = false;
 	m_lastUploadRequestMs = 0;
 	m_lastRestoreMs = 0;
 
+	if(!m_sessionActive)
+		BeginSession();
+
+	// A cycle that never produced a frame may have left the scope collecting. Stop it, but without
+	// asking for the waveform: that upload would be stale data we would only have to throw away.
+	// A cycle that ended with a frame is known to be stopped already, because a single capture
+	// stops the scope by itself.
+	if(!m_scopeStopped)
+	{
+		SendSCPI(":Work:STOPONLY");
+		DSTouchTransport::Frame stale;
+		while(m_tr->TakeFrame(stale))
+		{
+		}
+		m_scopeStopped = true;
+	}
+	m_scopeStopped = false;
+
 	switch(m_acqMode)
 	{
 		case ACQ_SINGLE:
 		case ACQ_NORMAL:
-			// The module can be left waiting for the configuration confirm that RUN depends on.
-			// While it waits the scope is never started, so the acquisition would sit there until
-			// the timeout. Ask the module first and only pay for the reset when it is needed: the
-			// reset STOP also asks for the previous waveform, and that upload has to finish before
-			// we may arm again.
-			{
-				bool needStop = true;
-				bool needDrain = false;
-				DSTouchTransport::Status status;
-				if(m_tr && m_tr->RequestStatus(status))
-				{
-					// Firmware before 1.2.0 reports no flags at all. Without them we cannot tell a
-					// healthy module from a wedged one, so keep resetting every cycle.
-					// A stuck confirm needs a STOP: RUN never reached the scope and nothing else
-					// clears that state.
-					needStop = !status.controlMode || status.waitingConfirm;
-
-					// The scope stops by itself after a single capture but the module does not
-					// notice, so RUNNING is often stale. It still means the previous cycle may be
-					// finishing its acknowledgements, and starting a RUN on top of that makes the
-					// scope abort the new transfer. A drain is enough and costs nothing when idle.
-					needDrain = status.running;
-
-					if(needStop)
-						LogDebug("DSTouchOscilloscope: resetting instrument (waiting=%u)\n",
-							status.waitingConfirm ? 1u : 0u);
-				}
-
-				if(m_tr && (needStop || needDrain))
-				{
-					if(needStop)
-						SendSCPI(":Work:STOP 0x%llX,0x%llX", 2ULL, 0ULL);
-
-					// A STOP also asks for the previous waveform; either way that transfer has to
-					// finish before we arm again. Throw the stale capture away.
-					m_tr->Drain(needStop ? 1500 : 800);
-					DSTouchTransport::Frame stale;
-					while(m_tr->TakeFrame(stale))
-					{
-					}
-				}
-			}
-
 			// Single acquisition with a normal trigger. The scope closes a relay on RUN and the
 			// input needs ~200 ms to settle, so arm with a trigger the signal cannot produce and
 			// only restore the real one once the relay has settled (see PollTrigger).
@@ -1063,7 +1082,7 @@ void DSTouchOscilloscope::BeginAcquisition()
 
 		case ACQ_AUTO:
 		case ACQ_FORCE:
-			// free running acquisition with the instrument's auto trigger
+			// Free running acquisition with the instrument's auto trigger
 			SendSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, 0ULL);
 			SendSCPI(":TRIGger:Mode 0x%llX", 0ULL);
 			m_params.collectMode = 0;
@@ -1084,16 +1103,9 @@ void DSTouchOscilloscope::BeginAcquisition()
 
 void DSTouchOscilloscope::LogStatus(const char* why)
 {
-	DSTouchTransport::Status st;
-	if(m_tr && m_tr->RequestStatus(st, 300))
-	{
-		LogWarning("DSTouchOscilloscope: %s (ready=%u transferring=%u running=%u waiting=%u "
-			"control=%u state=0x%02x)\n", why,
-			st.ready ? 1u : 0u, st.transferring ? 1u : 0u, st.running ? 1u : 0u,
-			st.waitingConfirm ? 1u : 0u, st.controlMode ? 1u : 0u, st.rawState);
-	}
-	else
-		LogWarning("DSTouchOscilloscope: %s (no status reply from the module)\n", why);
+	LogWarning("DSTouchOscilloscope: %s (session=%d armed=%d stopped=%d mode=%d)\n",
+		why, m_sessionActive ? 1 : 0, m_triggerArmed ? 1 : 0, m_scopeStopped ? 1 : 0,
+		(int)m_acqMode);
 }
 
 void DSTouchOscilloscope::RestoreTriggerLevel()
@@ -1110,12 +1122,6 @@ void DSTouchOscilloscope::RestoreTriggerLevel()
 	m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
 	m_sentinelActive = false;
 	m_lastRestoreMs = DSTouchTransport::now_ms();
-
-	// The scope cannot have finished capturing before one capture time has passed, and an upload
-	// request that arrives while it is still busy pops a dialog that blocks all further requests
-	// until someone touches the instrument. Leave a generous margin on top of the capture time.
-	m_firstPollMs = m_lastRestoreMs +
-		(uint64_t)llround(CaptureTimeSeconds() * 1000.0) + 800;
 }
 
 void DSTouchOscilloscope::Start()
@@ -1127,7 +1133,6 @@ void DSTouchOscilloscope::Start()
 		return;
 
 	m_acqMode = ACQ_NORMAL;
-	m_continuous = true;
 	m_triggerOneShot = false;
 	m_triggerArmed = true;
 	BeginAcquisition();
@@ -1142,7 +1147,6 @@ void DSTouchOscilloscope::StartSingleTrigger()
 		return;
 
 	m_acqMode = ACQ_SINGLE;
-	m_continuous = false;
 	m_triggerOneShot = true;
 	m_triggerArmed = true;
 	BeginAcquisition();
@@ -1152,16 +1156,18 @@ void DSTouchOscilloscope::Stop()
 {
 	lock_guard<recursive_mutex> lock(m_acqMutex);
 
-	m_continuous = false;
+
+	// Nothing is running, nothing to stop
+	if(!m_sessionActive)
+		return;
+
 	m_acqMode = ACQ_NONE;
 
-	// Ignore the request while a waveform is being transferred
+	// A transfer is already in flight: let it finish, AcquireData() ends the session afterwards
 	if(m_tr && m_tr->IsTransferActive())
 		return;
 
 	if(m_stopSent)
-		return;
-	if(!m_triggerArmed && (m_captureStartMs == 0))
 		return;
 
 	// Put the real level back before stopping, otherwise the scope stays armed with the sentinel
@@ -1186,7 +1192,6 @@ void DSTouchOscilloscope::ForceTrigger()
 		return;
 
 	m_acqMode = ACQ_FORCE;
-	m_continuous = false;
 	m_triggerOneShot = true;
 	m_triggerArmed = true;
 	BeginAcquisition();
@@ -1208,7 +1213,6 @@ void DSTouchOscilloscope::StartAutoTrigger()
 		return;
 
 	m_acqMode = ACQ_AUTO;
-	m_continuous = true;
 	m_triggerOneShot = false;
 	m_triggerArmed = true;
 	BeginAcquisition();
