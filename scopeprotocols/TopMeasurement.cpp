@@ -116,6 +116,10 @@ void TopMeasurement::Refresh(vk::raii::CommandBuffer& cmdBuf, shared_ptr<QueueHa
 		else
 			GetMinMaxVoltage(cmdBuf, queue, m_minmaxPipeline, m_minbuf, m_maxbuf, udin, vmin, vmax);
 
+		//The GPU path sizes the histogram buffer itself. The CPU path must do it explicitly,
+		//otherwise the writes below go into a zero sized buffer.
+		m_histogramBuf.resize(nbins, true);
+
 		auto hist = MakeHistogram(sdin, udin, vmin, vmax, nbins);
 		for(size_t i=0; i<nbins; i++)
 			m_histogramBuf[i] = hist[i];
