@@ -161,6 +161,12 @@ protected:
 	///@brief Voltage at the probe tip for an ADC code on a channel
 	double AdcCodeToVolts(size_t i, uint16_t code);
 
+	///@brief ADC code for a trigger level voltage, using the channel's current 0 V code
+	uint16_t VoltsToTriggerCode(size_t i, double volts);
+
+	///@brief Trigger level voltage for an ADC code, using the channel's current 0 V code
+	double TriggerCodeToVolts(size_t i, uint16_t code);
+
 	///@brief Re-send the trigger position after changing depth or channel count.
 	///The module computes trig_pos_percent = pos * 100 / (depth / nch) as a uint8 and the
 	///instrument rejects the whole configuration if that overflows, so we must keep it in range.

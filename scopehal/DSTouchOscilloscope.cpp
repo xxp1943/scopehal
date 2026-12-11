@@ -50,9 +50,9 @@ using namespace std;
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Hardware constants
 
-///@brief The instrument maps the input to a full 0..255 ADC range over 8 divisions, with 0 V at code 128
+///@brief The instrument maps 235 codes (10..245) over 8 divisions; 0 V is code 128 when offset is centered
 static const double ADC_MID             = 128.0;
-static const double ADC_CODES_PER_DIV   = 256.0 / 8.0;
+static const double ADC_CODES_PER_DIV   = 235.0 / 8.0;
 
 ///@brief The scope always runs at full sample rate unless it has to slow down to fill the requested window
 static const uint64_t DS4T252_MAX_RATE  = 200000000ULL;
@@ -512,9 +512,36 @@ uint16_t DSTouchOscilloscope::VoltsToAdcCode(size_t i, double volts)
 {
 	double perCode = VoltsPerCode(i);
 	if(perCode <= 0)
-		return 127;
+		return (uint16_t)ADC_MID;
 
 	double code = ADC_MID + volts / perCode;
+	if(code < 10)
+		code = 10;
+	if(code > 245)
+		code = 245;
+	return (uint16_t)llround(code);
+}
+
+double DSTouchOscilloscope::TriggerCodeToVolts(size_t i, uint16_t code)
+{
+	if(!IsValidChannel(i))
+		return 0;
+
+	// The trigger level is an absolute ADC code. Its voltage depends on where the channel's
+	// 0 V code currently is, which moves with the vertical offset.
+	return (code - m_params.channels[i].offsetCode) * VoltsPerCode(i);
+}
+
+uint16_t DSTouchOscilloscope::VoltsToTriggerCode(size_t i, double volts)
+{
+	if(!IsValidChannel(i))
+		return (uint16_t)ADC_MID;
+
+	double perCode = VoltsPerCode(i);
+	if(perCode <= 0)
+		return (uint16_t)ADC_MID;
+
+	double code = m_params.channels[i].offsetCode + volts / perCode;
 	if(code < 10)
 		code = 10;
 	if(code > 245)
@@ -649,7 +676,7 @@ void DSTouchOscilloscope::PushTrigger()
 	SendSCPI(":TRIGger:Type 0x%llX", (unsigned long long)edge);
 	SendSCPI(":TRIGger:Margin 0x%llX", m_triggerMargin);
 
-	uint16_t code = VoltsToAdcCode(ch, et->GetLevel());
+	uint16_t code = VoltsToTriggerCode(ch, et->GetLevel());
 	SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX", (unsigned long long)ch, (unsigned long long)code);
 
 	m_params.trigChannel = (uint16_t)ch;
@@ -675,7 +702,7 @@ void DSTouchOscilloscope::PullTrigger()
 
 	et->SetType(m_params.trigType ? EdgeTrigger::EDGE_FALLING : EdgeTrigger::EDGE_RISING);
 	et->SetInput(0, StreamDescriptor(GetOscilloscopeChannel(ch), 0), true);
-	et->SetLevel((float)AdcCodeToVolts(ch, m_params.channels[ch].triggerLevelCode));
+	et->SetLevel((float)TriggerCodeToVolts(ch, m_params.channels[ch].triggerLevelCode));
 }
 
 Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
