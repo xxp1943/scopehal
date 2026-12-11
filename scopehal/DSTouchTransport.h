@@ -170,6 +170,18 @@ public:
 	 */
 	bool RequestParameters(Parameters& params, unsigned int timeoutMs = 3000);
 
+	/**
+		@brief Wait until the waveform transfer and its ACK exchange have settled
+
+		A frame is handed to the caller as soon as WAVE_END arrives, but the module is still
+		waiting for the ACKs of the last sections and the instrument is still finishing. Starting
+		the next RUN inside that window makes the module's configuration write miss the
+		instrument's 0xF0 confirmation. Wait for the receive path to be idle for a quiet period.
+
+		@return true if the link settled before the timeout
+	 */
+	bool WaitForTransferIdle(unsigned int timeoutMs = 2000, unsigned int quietMs = 150);
+
 	///@brief Sends a SCPI command through the protocol's cmd=4 passthrough
 	bool SendSCPI(const std::string& text);
 
