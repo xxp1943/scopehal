@@ -75,8 +75,6 @@ static const uint16_t CMD_ACK                 = 103;
 static const uint16_t CMD_HEARTBEAT_ANSWER    = 104;
 static const uint16_t CMD_INDEX_PACKET        = 500;
 static const uint16_t CMD_DISCOVER            = 666;
-static const uint16_t CMD_UPLOAD_REQUEST      = 13;
-static const uint16_t CMD_GET_STATUS          = 12;
 
 static const uint64_t LOGIN_KEY = 0x18192A3B4C5D6FBBULL;
 
@@ -125,7 +123,6 @@ DSTouchTransport::DSTouchTransport(const string& args)
 	, m_exitRequested(false)
 	, m_transferError(false)
 	, m_haveParams(false)
-	, m_haveStatus(false)
 	, m_inFrame(false)
 {
 	// Parse "host[:port]"
@@ -433,14 +430,6 @@ bool DSTouchTransport::IsConnected()
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Packet level API
 
-void DSTouchTransport::RequestUpload()
-{
-	lock_guard<recursive_mutex> lock(m_rxMutex);
-	if(!m_token)
-		return;
-	SendWithToken(CMD_UPLOAD_REQUEST, nullptr, 0);
-}
-
 bool DSTouchTransport::SendSCPI(const string& text){
 	lock_guard<recursive_mutex> lock(m_rxMutex);
 	if(!m_token)
@@ -490,38 +479,6 @@ bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeou
 	}
 
 	LogWarning("DSTouchTransport: timed out waiting for parameter block\n");
-	return false;
-}
-
-bool DSTouchTransport::RequestStatus(Status& status, unsigned int timeoutMs)
-{
-	{
-		lock_guard<recursive_mutex> lock(m_rxMutex);
-		if(!m_token)
-			return false;
-		m_haveStatus = false;
-	}
-
-	SendWithToken(CMD_GET_STATUS, nullptr, 0);
-
-	uint64_t start = now_ms();
-	while((now_ms() - start) < timeoutMs)
-	{
-		Poll();
-
-		{
-			lock_guard<recursive_mutex> lock(m_rxMutex);
-			if(m_haveStatus)
-			{
-				m_haveStatus = false;
-				status = m_status;
-				return true;
-			}
-		}
-
-		this_thread::sleep_for(chrono::milliseconds(1));
-	}
-
 	return false;
 }
 
@@ -748,25 +705,6 @@ void DSTouchTransport::OnPacket(const uint8_t* data, size_t len)
 				m_token = token;
 			m_loginDone = true;
 			m_lastRxMs = now_ms();
-		}
-		return;
-	}
-
-	if(cmd == CMD_GET_STATUS)
-	{
-		// The module answers the status query directly, without the reliable framing used for
-		// parameters and waveforms, so it never reaches OnBusiness().
-		m_lastRxMs = now_ms();
-		if(len >= 8)
-		{
-			m_status.ready        = data[2] != 0;
-			m_status.transferring = data[3] != 0;
-			m_status.transferSize = rd32(data + 4);
-			m_status.rawState     = (len >= 9) ? data[8] : 0;
-			m_status.running        = (m_status.rawState & 0x01) != 0;
-			m_status.waitingConfirm = (m_status.rawState & 0x02) != 0;
-			m_status.controlMode    = (m_status.rawState & 0x04) != 0;
-			m_haveStatus = true;
 		}
 		return;
 	}

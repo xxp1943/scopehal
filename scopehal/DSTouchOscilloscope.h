@@ -172,10 +172,20 @@ protected:
 	///@brief Start one acquisition cycle (RUN) and arm our stop timer
 	void BeginAcquisition();
 
+	///@brief Enter sync mode and put the instrument into a known stopped state (once per session)
+	void BeginSession();
+
+	///@brief Leave sync mode and forget the session state
+
+	//Restores the real trigger level first so the panel is never left armed with the unreachable
+	//arming sentinel. sendExit is false when the instrument already asked us to leave sync mode:
+	//there is no point (and no way) to talk to it in that case.
+	void EndSession(bool sendExit);
+
 	///@brief Restore the real trigger level after the relay has settled (normal/single)
 	void RestoreTriggerLevel();
 
-	///@brief Log why an acquisition gave up, together with the module's own status flags
+	///@brief Log why an acquisition gave up
 	void LogStatus(const char* why);
 
 	///@brief Time needed to fill the configured memory, in seconds
@@ -224,9 +234,18 @@ protected:
 
 	///@brief Acquisition state
 	AcqMode m_acqMode;
-	bool m_continuous;
 	bool m_stopSent;
 	uint64_t m_captureStartMs;
+
+	///@brief True once BeginSession() has entered sync mode and stopped the instrument
+	bool m_sessionActive;
+
+	///@brief True when we know the instrument is not collecting
+
+	//Set when a frame was received (a completed single capture always leaves the scope stopped),
+	//or after a :Work:STOPONLY. A cycle that never produced a frame leaves it false, so the next
+	//cycle stops the instrument again before it re-arms.
+	bool m_scopeStopped;
 
 	///@brief When the current acquisition cycle was requested (set before any SCPI is sent)
 
@@ -249,14 +268,11 @@ protected:
 	///@brief True while the arming sentinel is programmed instead of the real trigger level
 	bool m_sentinelActive;
 
-	///@brief Time of the last cmd=13 upload request while waiting for the trigger
+	///@brief Time of the last :Work:REQWAVE while waiting for the trigger
 	uint64_t m_lastUploadRequestMs;
 
 	///@brief Time the real trigger level was last (re)sent while waiting for the trigger
 	uint64_t m_lastRestoreMs;
-
-	///@brief Earliest time to ask for the waveform: not before the trigger can have captured
-	uint64_t m_firstPollMs;
 
 	///@brief Requested vertical range per channel, in volts at the probe tip
 
