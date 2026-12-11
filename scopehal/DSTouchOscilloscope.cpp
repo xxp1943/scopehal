@@ -50,9 +50,9 @@ using namespace std;
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Hardware constants
 
-///@brief The instrument maps the vertical position (offset, trigger level) to 10..245, i.e. 235 codes over 8 divisions
-static const double ADC_MID             = 127.5;
-static const double ADC_CODES_PER_DIV   = 235.0 / 8.0;
+///@brief The instrument maps the input to a full 0..255 ADC range over 8 divisions, with 0 V at code 128
+static const double ADC_MID             = 128.0;
+static const double ADC_CODES_PER_DIV   = 256.0 / 8.0;
 
 ///@brief The scope always runs at full sample rate unless it has to slow down to fill the requested window
 static const uint64_t DS4T252_MAX_RATE  = 200000000ULL;
@@ -929,13 +929,17 @@ bool DSTouchOscilloscope::AcquireData()
 
 		double gain = VoltsPerCode(c);
 
+		// The offset code is the ADC code of 0 V for this channel. It is not always the center:
+		// moving the vertical offset moves the zero position in the captured codes.
+		uint16_t zeroCode = m_params.channels[c].offsetCode;
+
 		// ConvertUnsigned8BitSamples() computes (sample * gain - offset), so a positive offset
-		// puts the ADC mid code at zero volts.
+		// puts the ADC zero code at zero volts.
 		ConvertUnsigned8BitSamples(
 			wfm->m_samples.GetCpuPointer(),
 			raw.data(),
 			(float)gain,
-			(float)(ADC_MID * gain),
+			(float)(zeroCode * gain),
 			samplesPerChannel);
 
 		wfm->MarkSamplesModifiedFromCpu();
