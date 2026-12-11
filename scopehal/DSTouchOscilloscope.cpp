@@ -216,7 +216,7 @@ DSTouchOscilloscope::~DSTouchOscilloscope()
 
 	// Stop without asking for an upload we would have to receive and throw away
 	if(m_sessionActive)
-		SendSCPI(":Work:STOPONLY");
+		SendSCPI(":Work:STOPONLY 0x%llX,0x%llX", 2ULL, 0ULL);
 
 	// If a transfer is still in flight, let it finish: dropping the session mid transfer makes
 	// the module retry, give up and report a wireless transfer error on the scope.
@@ -739,7 +739,7 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			if((now - m_lastRestoreMs) >= 1000)
 				RestoreTriggerLevel();
 
-			SendSCPI(":Work:REQWAVE");
+			SendSCPI(":Work:REQWAVE 0x%llX,0x%llX", 2ULL, 0ULL);
 			m_lastUploadRequestMs = now;
 		}
 
@@ -981,7 +981,7 @@ void DSTouchOscilloscope::BeginSession()
 		return;
 
 	SendSCPI(":CONTROLenabled 0x%llX,0x%llX", 0ULL, 1ULL);
-	SendSCPI(":Work:STOPONLY");
+	SendSCPI(":Work:STOPONLY 0x%llX,0x%llX", 2ULL, 0ULL);
 
 	// Throw away anything that was already queued
 	DSTouchTransport::Frame stale;
@@ -1043,7 +1043,7 @@ void DSTouchOscilloscope::BeginAcquisition()
 	// stops the scope by itself.
 	if(!m_scopeStopped)
 	{
-		SendSCPI(":Work:STOPONLY");
+		SendSCPI(":Work:STOPONLY 0x%llX,0x%llX", 2ULL, 0ULL);
 		DSTouchTransport::Frame stale;
 		while(m_tr->TakeFrame(stale))
 		{
