@@ -137,6 +137,9 @@ protected:
 	///@brief Send a SCPI command to the module, with printf style formatting
 	void SendSCPI(const char* fmt, ...);
 
+	///@brief Send one configuration SCPI, paced so the module's receive queue is not overrun
+	void SendConfigSCPI(const char* fmt, ...);
+
 	///@brief Re-read the whole parameter block from the module
 	bool RefreshParams();
 
@@ -184,6 +187,15 @@ protected:
 
 	///@brief Restore the real trigger level after the relay has settled (normal/single)
 	void RestoreTriggerLevel();
+
+	///@brief Push every configuration field in m_params to the module (cached until RUN)
+	void SendFullConfig();
+
+	///@brief Send the full config and verify it against the module's parameter table
+	bool SyncFullConfig();
+
+	///@brief Compare a module parameter table readback against the expected configuration
+	bool ConfigMatches(const DSTouchTransport::Parameters& readback);
 
 	///@brief Log why an acquisition gave up
 	void LogStatus(const char* why);
@@ -267,6 +279,9 @@ protected:
 
 	///@brief True while the arming sentinel is programmed instead of the real trigger level
 	bool m_sentinelActive;
+
+	///@brief True when a setter changed the configuration and it has not been verified before RUN
+	bool m_configDirty;
 
 	///@brief Time of the last :Work:REQWAVE while waiting for the trigger
 	uint64_t m_lastUploadRequestMs;

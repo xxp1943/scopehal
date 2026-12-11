@@ -129,6 +129,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_triggerLevelCode(127)
 	, m_triggerTypeCode(0)
 	, m_sentinelActive(false)
+	, m_configDirty(false)
 	, m_lastUploadRequestMs(0)
 	, m_lastRestoreMs(0)
 	, m_lastFrameTime(0)
@@ -270,6 +271,25 @@ void DSTouchOscilloscope::SendSCPI(const char* fmt, ...)
 	m_tr->SendSCPI(buf);
 }
 
+void DSTouchOscilloscope::SendConfigSCPI(const char* fmt, ...)
+{
+	if(!m_tr)
+		return;
+
+	char buf[256];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+
+	LogDebug("DSTouchOscilloscope: SCPI \"%s\"\n", buf);
+	m_tr->SendSCPI(buf);
+
+	// The module has one receive queue; pacing a configuration burst keeps a later command (in
+	// practice :TRIGger:Mode) from being dropped while it is still ingesting the previous ones.
+	this_thread::sleep_for(chrono::milliseconds(5));
+}
+
 void DSTouchOscilloscope::BackgroundProcessing()
 {
 	// Dash the receive path: datagrams, ACK bookkeeping and heartbeats
@@ -363,6 +383,7 @@ void DSTouchOscilloscope::EnableChannel(size_t i)
 		return;
 	SendSCPI(":ANALOG:CHANNEL:Enable 0x%llX,0x%llX", (unsigned long long)i, 1ULL);
 	m_params.channels[i].enabled = 1;
+	m_configDirty = true;
 	SyncTriggerPosition();
 }
 
@@ -372,6 +393,7 @@ void DSTouchOscilloscope::DisableChannel(size_t i)
 		return;
 	SendSCPI(":ANALOG:CHANNEL:Enable 0x%llX,0x%llX", (unsigned long long)i, 0ULL);
 	m_params.channels[i].enabled = 0;
+	m_configDirty = true;
 
 	// If we just turned off the trigger source, move the trigger to the other channel
 	if((m_params.trigChannel == i) && m_params.channels[1 - i].enabled)
@@ -406,6 +428,7 @@ void DSTouchOscilloscope::SetChannelCoupling(size_t i, OscilloscopeChannel::Coup
 
 	SendSCPI(":ANALOG:CHANNEL:Coupling 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)code);
 	m_params.channels[i].coupling = (uint16_t)code;
+	m_configDirty = true;
 }
 
 vector<OscilloscopeChannel::CouplingType> DSTouchOscilloscope::GetAvailableCouplings(size_t /*i*/)
@@ -434,6 +457,7 @@ void DSTouchOscilloscope::SetChannelAttenuation(size_t i, double atten)
 
 	SendSCPI(":PROBEfactor 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)ratio);
 	m_params.channels[i].ratio1000 = ratio;
+	m_configDirty = true;
 
 	// The range at the probe tip scales with the attenuation, keep the reported value consistent
 	double vdiv = m_params.channels[i].vdivUv / 1000000.0;
@@ -461,6 +485,7 @@ void DSTouchOscilloscope::SetChannelBandwidthLimit(size_t i, unsigned int limit_
 	SendSCPI(":ANALOG:CHANNEL:BWlimit 0x%llX,0x%llX", (unsigned long long)i,
 		(unsigned long long)(limit_mhz ? 1 : 0));
 	m_params.channels[i].bandwidth = limit_mhz ? 1 : 0;
+	m_configDirty = true;
 }
 
 vector<unsigned int> DSTouchOscilloscope::GetChannelBandwidthLimiters(size_t /*i*/)
@@ -534,6 +559,7 @@ void DSTouchOscilloscope::SetChannelVoltageRange(size_t i, size_t /*stream*/, fl
 
 	SendSCPI(":ANALOG:CHANNEL:Vdiv 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)sel);
 	m_params.channels[i].vdivUv = sel;
+	m_configDirty = true;
 }
 
 OscilloscopeChannel* DSTouchOscilloscope::GetExternalTrigger()
@@ -555,6 +581,7 @@ void DSTouchOscilloscope::SetChannelOffset(size_t i, size_t /*stream*/, float of
 	uint16_t code = VoltsToAdcCode(i, offset);
 	SendSCPI(":ANALOG:CHANNEL:Offset 0x%llX,0x%llX", (unsigned long long)i, (unsigned long long)code);
 	m_params.channels[i].offsetCode = code;
+	m_configDirty = true;
 }
 
 bool DSTouchOscilloscope::CanInvert(size_t /*i*/)
@@ -569,6 +596,7 @@ void DSTouchOscilloscope::Invert(size_t i, bool invert)
 	SendSCPI(":ANALOG:CHANNEL:Invert 0x%llX,0x%llX", (unsigned long long)i,
 		(unsigned long long)(invert ? 1 : 0));
 	m_params.channels[i].invert = invert ? 1 : 0;
+	m_configDirty = true;
 }
 
 bool DSTouchOscilloscope::IsInverted(size_t i)
@@ -628,6 +656,7 @@ void DSTouchOscilloscope::PushTrigger()
 	m_params.channels[ch].triggerLevelCode = code;
 	m_triggerLevelCode = code;
 	m_triggerTypeCode = (uint16_t)edge;
+	m_configDirty = true;
 }
 
 void DSTouchOscilloscope::PullTrigger()
@@ -727,6 +756,12 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 			return TRIGGER_MODE_WAIT;
 		}
 
+		// The module can drop a parameter written while it is still busy with the RUN
+		// configuration write. Re-sending the real settings is harmless, so repeat them every
+		// second while no transfer is in flight.
+		if(!m_tr->IsTransferActive() && ((now - m_lastRestoreMs) >= 1000))
+			RestoreTriggerLevel();
+
 		// Asking for the waveform while the scope is still collecting is ignored by the module
 		// and pops a "system busy" note on the scope; it does not disturb sampling, so keep asking
 		// until a frame comes back. That is the only reliable way to notice a completed capture,
@@ -734,11 +769,6 @@ Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
 		// already coming in.
 		if(!m_tr->IsTransferActive() && ((now - m_lastUploadRequestMs) >= UPLOAD_POLL_MS))
 		{
-			// The module can drop a parameter written while it is still busy with the RUN
-			// configuration write. Re-sending the level is harmless, so repeat it while waiting.
-			if((now - m_lastRestoreMs) >= 1000)
-				RestoreTriggerLevel();
-
 			SendSCPI(":Work:REQWAVE 0x%llX,0x%llX", 2ULL, 0ULL);
 			m_lastUploadRequestMs = now;
 		}
@@ -1034,14 +1064,20 @@ void DSTouchOscilloscope::BeginAcquisition()
 	m_lastUploadRequestMs = 0;
 	m_lastRestoreMs = 0;
 
+	bool entered = false;
 	if(!m_sessionActive)
+	{
 		BeginSession();
+		entered = true;
+	}
 
-	// A cycle that never produced a frame may have left the scope collecting. Stop it, but without
-	// asking for the waveform: that upload would be stale data we would only have to throw away.
-	// A cycle that ended with a frame is known to be stopped already, because a single capture
-	// stops the scope by itself.
-	if(!m_scopeStopped)
+	// Normal and single start every cycle from a known stopped module. Besides clearing a pending
+	// configuration confirm, this keeps the arming sentinel out of the live panel: while the module
+	// is not running, the sentinel writes only update its parameter table and reach the instrument
+	// through the RUN configuration bundle. A cycle that never produced a frame may also have left
+	// the scope collecting, so stop it without asking for the upload (which would be stale data).
+	bool singleShot = (m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE);
+	if(!entered && (singleShot || !m_scopeStopped))
 	{
 		SendSCPI(":Work:STOPONLY 0x%llX,0x%llX", 2ULL, 0ULL);
 		DSTouchTransport::Frame stale;
@@ -1051,6 +1087,20 @@ void DSTouchOscilloscope::BeginAcquisition()
 		m_scopeStopped = true;
 	}
 	m_scopeStopped = false;
+
+	// Push and verify the whole configuration when the session starts or after a setting changed.
+	// If it cannot be made consistent, do not arm: leaving control mode tells the user something is
+	// wrong instead of hiding it behind a stale frame from the instrument's previous capture.
+	if(entered || m_configDirty)
+	{
+		if(!SyncFullConfig())
+		{
+			LogError("DSTouchOscilloscope: configuration readback never matched, leaving sync mode\n");
+			EndSession(true);
+			return;
+		}
+		m_configDirty = false;
+	}
 
 	switch(m_acqMode)
 	{
@@ -1122,6 +1172,180 @@ void DSTouchOscilloscope::RestoreTriggerLevel()
 	m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
 	m_sentinelActive = false;
 	m_lastRestoreMs = DSTouchTransport::now_ms();
+}
+
+/**
+	@brief Pushes every configuration field to the module
+
+	The module keeps its own parameter table and only writes it to the instrument when RUN is
+	received. Doing this while the module is stopped (after :Work:STOPONLY) means every field ends
+	up in that table without being live-forwarded to the instrument first.
+ */
+void DSTouchOscilloscope::SendFullConfig()
+{
+	size_t trigCh = (m_params.trigChannel < 2) ? m_params.trigChannel : 0;
+	bool singleShot = (m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_SINGLE);
+
+	// The instrument only accepts 0 or 1 here
+	uint16_t interpolation = (m_params.interpolation > 1) ? 1 : m_params.interpolation;
+	uint16_t collectMode = singleShot ? 1 : 0;
+	uint16_t trigMode = singleShot ? 1 : 0;
+
+	SendConfigSCPI(":SAMPLEtime 0x%llX", (unsigned long long)m_params.timeBasePs);
+	SendConfigSCPI(":STORAGEdepth 0x%llX", (unsigned long long)m_params.depth);
+	SendConfigSCPI(":Interpolation 0x%llX,0x%llX", 0ULL, (unsigned long long)interpolation);
+	SendConfigSCPI(":COLLECTmode 0x%llX,0x%llX", 0ULL, (unsigned long long)collectMode);
+
+	for(size_t i = 0; i < 2; i++)
+	{
+		auto& ch = m_params.channels[i];
+		SendConfigSCPI(":ANALOG:CHANNEL:Enable 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.enabled);
+		SendConfigSCPI(":ANALOG:CHANNEL:Invert 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.invert);
+		SendConfigSCPI(":ANALOG:CHANNEL:Coupling 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.coupling);
+		SendConfigSCPI(":ANALOG:CHANNEL:BWlimit 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.bandwidth);
+		SendConfigSCPI(":ANALOG:CHANNEL:Vdiv 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.vdivUv);
+		SendConfigSCPI(":ANALOG:CHANNEL:Offset 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.offsetCode);
+		SendConfigSCPI(":PROBEunit 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.unit);
+		SendConfigSCPI(":PROBEfactor 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)ch.ratio1000);
+	}
+
+	// Keep the position inside the window before the module turns it into a percentage
+	uint64_t perChannel = DepthPerChannel();
+	uint64_t maxPos = perChannel ? (perChannel - 1) : 0;
+	uint64_t pos = m_params.trigPosition;
+	if(pos > maxPos)
+		pos = maxPos;
+
+	SendConfigSCPI(":TRIGger:Mode 0x%llX", (unsigned long long)trigMode);
+	SendConfigSCPI(":TRIGger:Channel 0x%llX,0x%llX", (unsigned long long)trigCh, 1ULL);
+	SendConfigSCPI(":TRIGger:Type 0x%llX", (unsigned long long)m_triggerTypeCode);
+	SendConfigSCPI(":TRIGger:Margin 0x%llX", (unsigned long long)m_triggerMargin);
+
+	for(size_t i = 0; i < 2; i++)
+	{
+		uint16_t level = (i == trigCh) ? m_triggerLevelCode : m_params.channels[i].triggerLevelCode;
+
+		// A level at the top of the scale on a channel we are not triggering from is a leftover
+		// arming sentinel, not a value the user asked for.
+		if((i != trigCh) && (level >= 245))
+			level = m_params.channels[i].offsetCode;
+
+		SendConfigSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%llX,0x%llX",
+			(unsigned long long)i, (unsigned long long)level);
+		m_params.channels[i].triggerLevelCode = level;
+	}
+
+	SendConfigSCPI(":TRIGger:SAMPLEindex 0x%llX", (unsigned long long)pos);
+	SendConfigSCPI(":TRIGger:HOLDtime 0x%llX", (unsigned long long)m_params.trigHoldoffPs);
+
+	// Keep the cached copy identical to what we just programmed
+	m_params.interpolation = interpolation;
+	m_params.collectMode = collectMode;
+	m_params.trigMode = trigMode;
+	m_params.trigChannel = (uint16_t)trigCh;
+	m_params.trigType = m_triggerTypeCode;
+	m_params.trigMargin = m_triggerMargin;
+	m_params.trigPosition = pos;
+}
+
+/**
+	@brief Compares a module parameter table readback with the configuration we asked for
+ */
+bool DSTouchOscilloscope::ConfigMatches(const DSTouchTransport::Parameters& rb)
+{
+	bool ok = true;
+
+	auto check = [&ok](const char* name, uint64_t want, uint64_t got)
+	{
+		if(want != got)
+		{
+			LogWarning("DSTouchOscilloscope: config mismatch %s: expected %llu, module has %llu\n",
+				name, (unsigned long long)want, (unsigned long long)got);
+			ok = false;
+		}
+	};
+
+	check("timebase", m_params.timeBasePs, rb.timeBasePs);
+	check("depth", m_params.depth, rb.depth);
+	check("interpolation", m_params.interpolation, rb.interpolation);
+	check("collect mode", m_params.collectMode, rb.collectMode);
+
+	for(size_t i = 0; i < 2; i++)
+	{
+		char name[64];
+		snprintf(name, sizeof(name), "ch%zu enabled", i);
+		check(name, m_params.channels[i].enabled, rb.channels[i].enabled);
+		snprintf(name, sizeof(name), "ch%zu invert", i);
+		check(name, m_params.channels[i].invert, rb.channels[i].invert);
+		snprintf(name, sizeof(name), "ch%zu coupling", i);
+		check(name, m_params.channels[i].coupling, rb.channels[i].coupling);
+		snprintf(name, sizeof(name), "ch%zu bandwidth", i);
+		check(name, m_params.channels[i].bandwidth, rb.channels[i].bandwidth);
+		snprintf(name, sizeof(name), "ch%zu vdiv", i);
+		check(name, m_params.channels[i].vdivUv, rb.channels[i].vdivUv);
+		snprintf(name, sizeof(name), "ch%zu offset", i);
+		check(name, m_params.channels[i].offsetCode, rb.channels[i].offsetCode);
+		snprintf(name, sizeof(name), "ch%zu unit", i);
+		check(name, m_params.channels[i].unit, rb.channels[i].unit);
+		snprintf(name, sizeof(name), "ch%zu ratio", i);
+		check(name, m_params.channels[i].ratio1000, rb.channels[i].ratio1000);
+		snprintf(name, sizeof(name), "ch%zu trigger level", i);
+		check(name, m_params.channels[i].triggerLevelCode, rb.channels[i].triggerLevelCode);
+	}
+
+	check("trigger mode", m_params.trigMode, rb.trigMode);
+	check("trigger type", m_params.trigType, rb.trigType);
+	check("trigger channel", m_params.trigChannel, rb.trigChannel);
+	check("trigger margin", m_params.trigMargin, rb.trigMargin);
+	check("trigger position", m_params.trigPosition, rb.trigPosition);
+	check("trigger holdoff", m_params.trigHoldoffPs, rb.trigHoldoffPs);
+
+	return ok;
+}
+
+/**
+	@brief Sends the complete configuration and verifies it by reading the module table back
+
+	The module processes incoming SCPIs and the readback request in order, but a datagram can be
+	lost, so mismatched attempts are retried a few times.
+ */
+bool DSTouchOscilloscope::SyncFullConfig()
+{
+	if(!m_tr)
+		return false;
+
+	for(unsigned int attempt = 0; attempt < 3; attempt++)
+	{
+		SendFullConfig();
+
+		// Let the module drain the configuration burst before the readback request: the packets are
+		// separate datagrams and can otherwise overtake each other, which makes the readback stale.
+		this_thread::sleep_for(chrono::milliseconds(300));
+
+		DSTouchTransport::Parameters rb;
+		if(m_tr->RequestParameters(rb, 3000))
+		{
+			if(ConfigMatches(rb))
+			{
+				m_params = rb;
+				return true;
+			}
+		}
+		else
+			LogWarning("DSTouchOscilloscope: no parameter readback (attempt %u)\n", attempt + 1);
+
+		this_thread::sleep_for(chrono::milliseconds(100));
+	}
+
+	return false;
 }
 
 void DSTouchOscilloscope::Start()
@@ -1373,6 +1597,7 @@ void DSTouchOscilloscope::SetSampleDepth(uint64_t depth)
 
 	SendSCPI(":STORAGEdepth 0x%llX", (unsigned long long)total);
 	m_params.depth = total;
+	m_configDirty = true;
 
 	// Changing the depth invalidates the trigger position; the instrument rejects the whole
 	// configuration if the resulting percentage overflows, so fix it immediately.
@@ -1399,6 +1624,7 @@ void DSTouchOscilloscope::SetSampleRate(uint64_t rate)
 
 	SendSCPI(":SAMPLEtime 0x%llX", (unsigned long long)(sel * 10));
 	m_params.timeBasePs = sel * 10;
+	m_configDirty = true;
 }
 
 bool DSTouchOscilloscope::IsInterleaving()
@@ -1427,6 +1653,7 @@ void DSTouchOscilloscope::SetTriggerOffset(int64_t offset)
 
 	SendSCPI(":TRIGger:SAMPLEindex 0x%llX", (unsigned long long)pos);
 	m_params.trigPosition = (uint64_t)pos;
+	m_configDirty = true;
 }
 
 int64_t DSTouchOscilloscope::GetTriggerOffset()
