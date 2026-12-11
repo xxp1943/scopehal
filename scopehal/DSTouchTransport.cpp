@@ -681,6 +681,37 @@ void DSTouchTransport::Poll()
 		FlushAcks();
 }
 
+bool DSTouchTransport::WaitForTransferIdle(unsigned int timeoutMs, unsigned int quietMs)
+{
+	uint64_t start = now_ms();
+	uint64_t lastActivity = start;
+
+	while((now_ms() - start) < timeoutMs)
+	{
+		// Keep the receive path serviced: retransmissions and the last ACK batch may still be
+		// arriving while the module waits for the transfer to be acknowledged.
+		Poll();
+
+		bool busy = false;
+		uint64_t now = now_ms();
+		{
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			busy = m_inFrame || !m_ackPending.empty();
+			if(m_lastAckMs > lastActivity)
+				lastActivity = m_lastAckMs;
+			if(m_lastRxMs > lastActivity)
+				lastActivity = m_lastRxMs;
+		}
+
+		if(!busy && ((now - lastActivity) >= quietMs))
+			return true;
+
+		this_thread::sleep_for(chrono::milliseconds(5));
+	}
+
+	return false;
+}
+
 void DSTouchTransport::OnPacket(const uint8_t* data, size_t len)
 {
 	if(len < 2)

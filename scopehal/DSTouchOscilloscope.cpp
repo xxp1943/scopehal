@@ -287,7 +287,8 @@ void DSTouchOscilloscope::SendConfigSCPI(const char* fmt, ...)
 
 	// The module has one receive queue; pacing a configuration burst keeps a later command (in
 	// practice :TRIGger:Mode) from being dropped while it is still ingesting the previous ones.
-	this_thread::sleep_for(chrono::milliseconds(5));
+	// 10 ms also leaves the module enough time to service its logging path at the normal level.
+	this_thread::sleep_for(chrono::milliseconds(10));
 }
 
 void DSTouchOscilloscope::BackgroundProcessing()
@@ -824,7 +825,12 @@ bool DSTouchOscilloscope::AcquireData()
 		// The transfer did finish, so the scope is stopped; just move on to the next cycle
 		m_scopeStopped = true;
 		if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
+		{
+			// Let the module finish its ACK wait before the next RUN rewrites the configuration
+			if(!m_tr->WaitForTransferIdle())
+				LogWarning("DSTouchOscilloscope: transfer did not settle before re-arming\n");
 			BeginAcquisition();
+		}
 		else
 			EndSession(true);
 
@@ -960,7 +966,15 @@ bool DSTouchOscilloscope::AcquireData()
 
 	// Normal and auto repeat; single, force and "user pressed stop" end the session
 	if((m_acqMode == ACQ_NORMAL) || (m_acqMode == ACQ_AUTO))
+	{
+		// The frame is delivered as soon as WAVE_END arrives, but the module still waits for the
+		// ACKs of the last sections and the instrument is still finishing. Re-arming inside that
+		// window makes the next RUN's configuration write miss the 0xF0 confirmation, so the
+		// scope never starts and the following REQWAVE returns its previous buffer.
+		if(!m_tr->WaitForTransferIdle())
+			LogWarning("DSTouchOscilloscope: transfer did not settle before re-arming\n");
 		BeginAcquisition();
+	}
 	else
 		EndSession(true);
 
@@ -1142,6 +1156,12 @@ void DSTouchOscilloscope::BeginAcquisition()
 		default:
 			break;
 	}
+
+	// Give the module time to consume the preceding mode/sentinel/configuration SCPIs before RUN
+	// turns them into the instrument's register bundle. Without this gap the RUN datagram can
+	// overtake the tail of the burst (or arrive while the module is still busy), and the
+	// instrument never confirms the configuration.
+	this_thread::sleep_for(chrono::milliseconds(50));
 
 	SendSCPI(":Work:RUN 0x%llX,0x%llX", 2ULL, 0ULL);
 	m_captureStartMs = DSTouchTransport::now_ms();
