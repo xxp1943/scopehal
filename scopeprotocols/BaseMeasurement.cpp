@@ -132,6 +132,10 @@ void BaseMeasurement::Refresh(
 		PrepareForCpuAccess(sin, uin);
 		m_histogramBuf.PrepareForCpuAccess();
 
+		//The GPU path sizes the histogram buffer itself. The CPU path must do it explicitly,
+		//otherwise the writes below go into a zero sized buffer.
+		m_histogramBuf.resize(nbins, true);
+
 		auto hist = MakeHistogram(sin, uin, vmin, vmax, nbins);
 		for(size_t i=0; i<nbins; i++)
 			m_histogramBuf[i] = hist[i];
