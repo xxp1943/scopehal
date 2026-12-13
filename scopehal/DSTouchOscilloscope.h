@@ -194,6 +194,9 @@ protected:
 	///@brief Restore the real trigger level after the relay has settled (normal/single)
 	void RestoreTriggerLevel();
 
+	///@brief Handles the instrument leaving sync mode: stop, keep ACKing the in-flight transfer
+	void BeginExitWait();
+
 	///@brief Push every configuration field in m_params to the module (cached until RUN)
 	void SendFullConfig();
 
@@ -288,6 +291,10 @@ protected:
 
 	///@brief True when a setter changed the configuration and it has not been verified before RUN
 	bool m_configDirty;
+
+	///@brief True while waiting for the transfer to settle after the instrument left sync mode
+	bool m_exitWaitActive;
+	uint64_t m_exitWaitStartMs;
 
 	///@brief Time of the last :Work:REQWAVE while waiting for the trigger
 	uint64_t m_lastUploadRequestMs;

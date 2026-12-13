@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <utility>
@@ -82,7 +83,28 @@ static const uint16_t DISCOVERY_PORT = 63333;
 static const uint16_t SERVICE_PORT   = 8888;
 
 static const uint64_t HEARTBEAT_INTERVAL_MS = 1000;
-static const uint64_t ACK_INTERVAL_MS       = 20;
+
+/**
+	@brief How long the receive path must be quiet before incomplete batches are acknowledged
+
+	The official client examples coalesce partial ACKs on ~200 ms of receive idle. Sending them
+	while the module is still streaming makes the module's reliable layer wake up early and
+	retransmit the tail of the window it is still sending.
+ */
+static const uint64_t ACK_IDLE_MS           = 200;
+
+/**
+	@brief Minimum interval between two ACKs carrying the same bitmap for the same batch
+
+	A retransmitted fragment normally means the module did not get our ACK; but when it has
+	already moved on, replying to every copy produces a burst of stale ACKs. Answer at most once
+	per interval, which still recovers a lost ACK (the module retries after 3 s).
+ */
+static const uint64_t ACK_REPEAT_MS         = 500;
+
+///@brief Bitmap value that means the whole 32 section window was received
+static const uint32_t ACK_WINDOW_MASK       = 0xffffffffu;
+
 static const uint64_t LINK_TIMEOUT_MS       = 5000;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -122,8 +144,13 @@ DSTouchTransport::DSTouchTransport(const string& args)
 	, m_heartbeatReplies(0)
 	, m_exitRequested(false)
 	, m_transferError(false)
+	, m_newestBatch(0)
+	, m_haveBatch(false)
 	, m_haveParams(false)
 	, m_inFrame(false)
+	, m_frameBatch(0)
+	, m_frameSection(0)
+	, m_frameOutOfOrder(false)
 {
 	// Parse "host[:port]"
 	string host = args;
@@ -175,10 +202,114 @@ string DSTouchTransport::GetTransportName()
 }
 
 /**
+	@brief Reads a NUL terminated ASCII field out of a fixed width protocol string
+ */
+static string ReadFixedString(const uint8_t* p, size_t offset, size_t len)
+{
+	string out;
+	for(size_t i = offset; (i < (offset + len)) && p[i]; i++)
+		out.push_back((char)p[i]);
+	return out;
+}
+
+/**
+	@brief Parses a discovery response
+
+	@return true if the packet is a current (214 byte) discovery reply with usable fields
+ */
+static bool ParseDiscoveryResponse(
+	const uint8_t* buf, size_t len, string& ip, string& name, string& firmware)
+{
+	if(len < 214)
+		return false;
+	if(rd16(buf) != CMD_DISCOVER)
+		return false;
+
+	ip = ReadFixedString(buf, 52, 16);
+	name = ReadFixedString(buf, 17, 15);
+	firmware = ReadFixedString(buf, 68, 16);
+
+	return !ip.empty() && !name.empty();
+}
+
+/**
+	@brief Asks a single module (by address) for its discovery response, to learn its firmware version
+
+	This is only used before login: the module does not answer discovery while a client is
+	connected, so it cannot be used once the session is up.
+ */
+static bool QueryModuleInfo(
+	const string& host, unsigned int timeoutMs, string& name, string& firmware)
+{
+	Socket sock(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if(!sock.IsValid() || !sock.Bind(0))
+		return false;
+
+	ZSOCKET fd = sock;
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(DISCOVERY_PORT);
+	if(1 != inet_pton(AF_INET, host.c_str(), &addr.sin_addr))
+		return false;
+
+	uint8_t request[4];
+	wr16(request, CMD_DISCOVER);
+	wr16(request + 2, 0);
+	if(sendto(fd, (const char*)request, (int)sizeof(request), 0,
+		(struct sockaddr*)&addr, sizeof(addr)) < 0)
+	{
+		return false;
+	}
+
+	uint64_t start = DSTouchTransport::now_ms();
+	while((DSTouchTransport::now_ms() - start) < timeoutMs)
+	{
+		fd_set rfds;
+		FD_ZERO(&rfds);
+		FD_SET(fd, &rfds);
+		struct timeval tv;
+		tv.tv_sec = 0;
+		tv.tv_usec = 20000;
+#ifdef _WIN32
+		int ready = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+		int ready = select((int)fd + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+		if(ready <= 0)
+			continue;
+
+		uint8_t buf[512];
+		struct sockaddr_in from;
+#ifdef _WIN32
+		int fromlen = sizeof(from);
+#else
+		socklen_t fromlen = sizeof(from);
+#endif
+		int n = recvfrom(fd, (char*)buf, sizeof(buf), 0,
+			(struct sockaddr*)&from, &fromlen);
+
+		string ip;
+		string deviceName;
+		string version;
+		if(!ParseDiscoveryResponse(buf, (size_t)n, ip, deviceName, version))
+			continue;
+
+		name = deviceName;
+		firmware = version;
+		return true;
+	}
+
+	return false;
+}
+
+/**
 	@brief Sends a broadcast discovery request to every broadcast address we can guess
 
 	The module does not answer the limited broadcast 255.255.255.255 on all networks, so we also
-	try the directed broadcast address of each local IPv4 interface (assuming a /24).
+	try the directed broadcast address of each local IPv4 interface (assuming a /24). Requests are
+	repeated for two seconds, since Wi-Fi broadcast delivery is lossy.
  */
 vector<TransportEndpoint> DSTouchTransport::EnumTransportEndpoints()
 {
@@ -194,6 +325,21 @@ vector<TransportEndpoint> DSTouchTransport::EnumTransportEndpoints()
 	ZSOCKET fd = sock;
 	int one = 1;
 	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (const char*)&one, sizeof(one));
+
+	// The ask_port field is a compatibility field (the current firmware replies to the source
+	// address and port), but the protocol documents it as the client's local port.
+	uint16_t localPort = 0;
+	{
+		struct sockaddr_in local;
+		memset(&local, 0, sizeof(local));
+#ifdef _WIN32
+		int ll = sizeof(local);
+#else
+		socklen_t ll = sizeof(local);
+#endif
+		if(0 == getsockname(fd, (struct sockaddr*)&local, &ll))
+			localPort = ntohs(local.sin_port);
+	}
 
 	// Build a list of targets: limited broadcast plus x.y.z.255 for each local address
 	set<string> targets;
@@ -228,29 +374,32 @@ vector<TransportEndpoint> DSTouchTransport::EnumTransportEndpoints()
 		}
 	}
 
-	// Redundant requests are cheap; send each target twice to survive a single lost datagram
 	uint8_t request[4];
 	wr16(request, CMD_DISCOVER);
-	wr16(request + 2, 0);
+	wr16(request + 2, localPort);
 
-	for(auto& t : targets)
-	{
-		struct sockaddr_in addr;
-		memset(&addr, 0, sizeof(addr));
-		addr.sin_family = AF_INET;
-		addr.sin_port = htons(DISCOVERY_PORT);
-		if(1 != inet_pton(AF_INET, t.c_str(), &addr.sin_addr))
-			continue;
-		for(int i = 0; i < 2; i++)
-			sendto(fd, (const char*)request, (int)sizeof(request), 0,
-				(struct sockaddr*)&addr, sizeof(addr));
-	}
-
-	// Collect replies for a while
-	uint64_t start = DSTouchTransport::now_ms();
+	uint64_t start = now_ms();
+	uint64_t nextQuery = start;
 	set<string> seen;
-	while(now_ms() - start < 400)
+	while((now_ms() - start) < 2000)
 	{
+		uint64_t now = now_ms();
+		if(now >= nextQuery)
+		{
+			for(auto& t : targets)
+			{
+				struct sockaddr_in addr;
+				memset(&addr, 0, sizeof(addr));
+				addr.sin_family = AF_INET;
+				addr.sin_port = htons(DISCOVERY_PORT);
+				if(1 != inet_pton(AF_INET, t.c_str(), &addr.sin_addr))
+					continue;
+				sendto(fd, (const char*)request, (int)sizeof(request), 0,
+					(struct sockaddr*)&addr, sizeof(addr));
+			}
+			nextQuery = now + 500;
+		}
+
 		fd_set rfds;
 		FD_ZERO(&rfds);
 		FD_SET(fd, &rfds);
@@ -273,22 +422,23 @@ vector<TransportEndpoint> DSTouchTransport::EnumTransportEndpoints()
 		socklen_t fromlen = sizeof(from);
 #endif
 		int n = recvfrom(fd, (char*)buf, sizeof(buf), 0, (struct sockaddr*)&from, &fromlen);
-		if(n < 214)
-			continue;
-		if(rd16(buf) != CMD_DISCOVER)
+
+		// Only accept a real discovery reply: it comes from the discovery port and its own
+		// address field has to match the datagram's source address.
+		if(ntohs(from.sin_port) != DISCOVERY_PORT)
 			continue;
 
-		char ip[64] = "";
-		size_t k = 0;
-		for(size_t i = 52; (i < (52 + 16)) && (k < sizeof(ip) - 1) && buf[i]; i++)
-			ip[k++] = (char)buf[i];
-		ip[k] = '\0';
+		string ip;
+		string name;
+		string firmware;
+		if(!ParseDiscoveryResponse(buf, (size_t)n, ip, name, firmware))
+			continue;
 
-		char name[32] = "";
-		k = 0;
-		for(size_t i = 17; (i < (17 + 15)) && (k < sizeof(name) - 1) && buf[i]; i++)
-			name[k++] = (char)buf[i];
-		name[k] = '\0';
+		struct in_addr claimed;
+		if(1 != inet_pton(AF_INET, ip.c_str(), &claimed))
+			continue;
+		if(claimed.s_addr != from.sin_addr.s_addr)
+			continue;
 
 		if(seen.find(ip) != seen.end())
 			continue;
@@ -296,7 +446,8 @@ vector<TransportEndpoint> DSTouchTransport::EnumTransportEndpoints()
 
 		TransportEndpoint ep;
 		ep.path = ip;
-		ep.description = string(name) + " (DSTouch)";
+		ep.description = name + " (DSTouch" +
+			(firmware.empty() ? string() : (" " + firmware)) + ")";
 		ret.push_back(ep);
 	}
 
@@ -321,6 +472,25 @@ bool DSTouchTransport::Connect()
 		return false;
 	}
 	LogDebug("DSTouchTransport: opened session to %s:%u\n", m_host.c_str(), m_port);
+
+	// The driver needs :Work:STOPONLY and :Work:REQWAVE, which stock 1.0.0 firmware does not
+	// implement. Discovery works before login, so use it to learn the version and warn early
+	// instead of silently receiving no waveforms later.
+	{
+		string name;
+		string firmware;
+		if(QueryModuleInfo(m_host, 300, name, firmware))
+		{
+			m_deviceName = name;
+			m_fwVersion = firmware;
+			LogDebug("DSTouchTransport: module \"%s\" firmware %s\n", name.c_str(), firmware.c_str());
+			if(firmware == "1.0.0")
+			{
+				LogWarning("DSTouchTransport: module firmware %s lacks :Work:STOPONLY/:Work:REQWAVE; "
+					"waveform acquisition needs firmware 1.0.0+gzy.1 or newer\n", firmware.c_str());
+			}
+		}
+	}
 
 	// LOGIN: cmd(2), reserved(6), key(8), token(4), reserved(4)
 	uint8_t request[24];
@@ -359,12 +529,20 @@ bool DSTouchTransport::Connect()
 		LogError("DSTouchTransport: login rejected (%s)\n", why);
 		return false;
 	}
+	if(m_token == 0)
+	{
+		// The session token is what makes every later command legal; a zero token means the
+		// login reply was not usable even though its error code said success.
+		LogError("DSTouchTransport: login reply carried a zero session token\n");
+		return false;
+	}
 
 	LogDebug("DSTouchTransport: session token 0x%08X\n", m_token);
 
 	// A previous session may have died in the middle of a transfer; the module keeps its own
-	// state, but ours must not start out believing a frame is being assembled.
-	AbortTransfer();
+	// state, but ours must not start out believing a frame is being assembled or carry ACK
+	// bookkeeping for batches of the old session.
+	ResetSessionState();
 
 	// Fetch the initial parameter block
 	Parameters params;
@@ -439,9 +617,15 @@ bool DSTouchTransport::SendSCPI(const string& text){
 	if(cmd.empty() || cmd.back() != '\n')
 		cmd += "\n";
 
-	// Whole datagram must stay under 100 bytes (6 bytes of header)
-	if(cmd.size() > 90)
-		cmd.resize(90);
+	// Whole datagram must stay at or under 100 bytes, including the 6 byte header. The official
+	// clients reject longer commands instead of truncating them: a cut off command can still
+	// parse as a different, valid command.
+	if((cmd.size() + 6) > 100)
+	{
+		LogWarning("DSTouchTransport: SCPI command too long (%zu bytes of text, max 94): %s\n",
+			cmd.size(), cmd.c_str());
+		return false;
+	}
 
 	SendWithToken(CMD_SCPI, (const uint8_t*)cmd.data(), cmd.size());
 	return true;
@@ -456,11 +640,34 @@ bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeou
 		m_haveParams = false;
 	}
 
-	SendWithToken(CMD_PARAM_LIST, nullptr, 0);
-
+	// The official examples re-ask a few times: UDP requests get dropped, and the module does
+	// not answer at all while its reliable layer is waiting for ACKs.
+	const int maxRequests = 3;
+	int requests = 0;
 	uint64_t start = now_ms();
+	uint64_t nextRequestMs = start;
+
 	while((now_ms() - start) < timeoutMs)
 	{
+		uint64_t now = now_ms();
+
+		bool transferActive;
+		{
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			transferActive = m_inFrame;
+		}
+
+		if(!transferActive && (requests < maxRequests) && (now >= nextRequestMs))
+		{
+			{
+				lock_guard<recursive_mutex> lock(m_rxMutex);
+				m_haveParams = false;
+			}
+			SendWithToken(CMD_PARAM_LIST, nullptr, 0);
+			requests++;
+			nextRequestMs = now + 1000;
+		}
+
 		Poll();
 
 		// Do not sleep while holding the lock: the acquisition thread polls the same socket and
@@ -506,8 +713,9 @@ void DSTouchTransport::AbortTransfer()
 {
 	lock_guard<recursive_mutex> lock(m_rxMutex);
 	m_partialFrame = Frame();
+	m_frameSections.clear();
 	m_inFrame = false;
-	m_seenSections.clear();
+	m_frameOutOfOrder = false;
 	m_transferError = false;
 }
 
@@ -586,27 +794,16 @@ void DSTouchTransport::SendWithToken(uint16_t cmd, const uint8_t* payload, size_
 	m_socket.SendLooped(packet, (int)(6 + len));
 }
 
-void DSTouchTransport::QueueAck(uint32_t batch, uint16_t section)
+void DSTouchTransport::SendAck(uint32_t batch, uint32_t mask)
 {
-	auto& mask = m_rxMasks[batch];
-	mask |= (1u << section);
-	m_ackPending.insert(batch);
-
-	// Whole window received: acknowledge right away so the module doesn't stall
-	if(mask == 0xffffffffu)
-		FlushAcks();
-
-	// Keep the map bounded: batches are monotonic, old entries are never used again
-	if(m_rxMasks.size() > 64)
-	{
-		for(auto it = m_rxMasks.begin(); it != m_rxMasks.end(); )
-		{
-			if(it->first + 32 < batch)
-				it = m_rxMasks.erase(it);
-			else
-				++it;
-		}
-	}
+	// cmd(2) + token(4) + reserved(2) + batch(4) + bitmap(4)
+	uint8_t packet[16];
+	wr16(packet, CMD_ACK);
+	wr32(packet + 2, m_token);
+	wr16(packet + 6, 0);
+	wr32(packet + 8, batch);
+	wr32(packet + 12, mask);
+	m_socket.SendLooped(packet, (int)sizeof(packet));
 }
 
 void DSTouchTransport::FlushAcks()
@@ -614,23 +811,130 @@ void DSTouchTransport::FlushAcks()
 	if(m_ackPending.empty())
 		return;
 
-	for(auto batch : m_ackPending)
+	uint64_t now = now_ms();
+	for(auto it = m_ackPending.begin(); it != m_ackPending.end(); )
 	{
-		auto it = m_rxMasks.find(batch);
-		uint32_t mask = (it == m_rxMasks.end()) ? 0 : it->second;
+		uint32_t batch = *it;
+		auto state = m_rxBatches.find(batch);
+		if(state == m_rxBatches.end())
+		{
+			it = m_ackPending.erase(it);
+			continue;
+		}
 
-		// cmd(2) + token(4) + reserved(2) + batch(4) + bitmap(4)
-		uint8_t packet[16];
-		wr16(packet, CMD_ACK);
-		wr32(packet + 2, m_token);
-		wr16(packet + 6, 0);
-		wr32(packet + 8, batch);
-		wr32(packet + 12, mask);
-		m_socket.SendLooped(packet, (int)sizeof(packet));
+		// Never repeat the same bitmap back to back. A retransmitted section is usually a copy we
+		// already acknowledged; answering every copy produces a burst of stale ACKs, and the
+		// module logs each one after it has advanced the batch. Retrying after ACK_REPEAT_MS still
+		// recovers a genuinely lost ACK from the module's own retransmission.
+		if(state->second.acked && (state->second.lastAckMask == state->second.mask) &&
+			((now - state->second.lastAckMs) < ACK_REPEAT_MS))
+		{
+			it = m_ackPending.erase(it);
+			continue;
+		}
+
+		SendAck(batch, state->second.mask);
+		state->second.lastAckMask = state->second.mask;
+		state->second.lastAckMs = now;
+		state->second.acked = true;
+		m_lastAckMs = now;
+		it = m_ackPending.erase(it);
+	}
+}
+
+/**
+	@brief Handles one reliable fragment: drop stale/duplicate sections, ACK it, dispatch its payload
+
+	The module advances a batch as soon as one ACK covers its remaining sections. Anything sent
+	for that batch afterwards is logged by the module as "the ack packet is delayed", so
+	retransmissions are acknowledged in a coalesced way instead of one packet at a time.
+ */
+void DSTouchTransport::OnFragment(
+	uint32_t batch, uint16_t section, uint16_t userCmd, const uint8_t* payload, size_t len)
+{
+	if(section > 31)
+		return;
+
+	// Drop anything the module has already moved past: there is no useful ACK for it and its
+	// data does not belong to the frame being assembled.
+	if(m_haveBatch)
+	{
+		int32_t delta = (int32_t)(batch - m_newestBatch);
+		if(delta < 0)
+			return;
+		if(delta > 0)
+		{
+			m_newestBatch = batch;
+			m_ackPending.clear();
+
+			// Keep the bookkeeping bounded: only the last few batches can still matter
+			if(m_rxBatches.size() > 16)
+			{
+				for(auto it = m_rxBatches.begin(); it != m_rxBatches.end(); )
+				{
+					if((int32_t)(it->first - m_newestBatch) < -8)
+						it = m_rxBatches.erase(it);
+					else
+						++it;
+				}
+			}
+		}
+	}
+	else
+	{
+		m_newestBatch = batch;
+		m_haveBatch = true;
 	}
 
+	auto& state = m_rxBatches[batch];
+	uint32_t bit = 1u << section;
+	bool duplicate = (state.mask & bit) != 0;
+	if(!duplicate)
+		state.mask |= bit;
+
+	// Always queue the batch: when the module retransmits sections because our completion ACK was
+	// lost, this is what acknowledges them again (coalesced, once the receive path is quiet).
+	m_ackPending.insert(batch);
+
+	if(!duplicate)
+	{
+		// A complete window or a parameter/terminal event is acknowledged right away; incomplete
+		// windows wait for the receive path to go quiet so the module is not woken mid-window.
+		if((state.mask == ACK_WINDOW_MASK) ||
+			(userCmd == CMD_PARAM_LIST) ||
+			(userCmd == CMD_WAVE_END) ||
+			(userCmd == CMD_ERROR) ||
+			(userCmd == CMD_WAVE_CANCEL) ||
+			(userCmd == CMD_EXIT_CTRL_MODE))
+		{
+			FlushAcks();
+		}
+	}
+
+	if(duplicate)
+	{
+		LogDebug("DSTouchTransport: duplicate section %u of batch %u\n", section, batch);
+		return;
+	}
+
+	OnBusiness(batch, section, userCmd, payload, len);
+}
+
+void DSTouchTransport::ResetSessionState()
+{
+	lock_guard<recursive_mutex> lock(m_rxMutex);
+	m_rxBatches.clear();
 	m_ackPending.clear();
-	m_lastAckMs = now_ms();
+	m_newestBatch = 0;
+	m_haveBatch = false;
+	m_partialFrame = Frame();
+	m_frameSections.clear();
+	m_inFrame = false;
+	m_frameBatch = 0;
+	m_frameSection = 0;
+	m_frameOutOfOrder = false;
+	m_transferError = false;
+	m_exitRequested = false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -676,8 +980,10 @@ void DSTouchTransport::Poll()
 		m_lastHeartbeatMs = now;
 	}
 
-	// Deferred ACKs
-	if(!m_ackPending.empty() && ((now - m_lastAckMs) >= ACK_INTERVAL_MS))
+	// Deferred ACKs: only once the receive path has been quiet for a while. This keeps the module
+	// from being woken in the middle of a window it is still sending (which makes its reliable
+	// layer retransmit the tail), while still answering lost or partially received windows.
+	if(!m_ackPending.empty() && ((now - m_lastRxMs) >= ACK_IDLE_MS))
 		FlushAcks();
 }
 
@@ -742,8 +1048,12 @@ void DSTouchTransport::OnPacket(const uint8_t* data, size_t len)
 
 	if(cmd == CMD_INDEX_PACKET)
 	{
-		if(len < 10)
+		// Reliable fragment: cmd(2) + section(2) + batch(4) + user_cmd(2) + payload
+		if((len < 10) || (len > 1472))
+		{
+			LogWarning("DSTouchTransport: bad fragment length %zu\n", len);
 			return;
+		}
 		uint16_t section = rd16(data + 2);
 		uint32_t batch = rd32(data + 4);
 		uint16_t userCmd = rd16(data + 8);
@@ -752,15 +1062,7 @@ void DSTouchTransport::OnPacket(const uint8_t* data, size_t len)
 
 		m_lastRxMs = now_ms();
 
-		// Always acknowledge, even for retransmissions we already processed
-		QueueAck(batch, section);
-
-		auto key = make_pair(batch, section);
-		if(m_seenSections.find(key) != m_seenSections.end())
-			return;
-		m_seenSections.insert(key);
-
-		OnBusiness(batch, section, userCmd, data + 10, len - 10);
+		OnFragment(batch, section, userCmd, data + 10, len - 10);
 		return;
 	}
 
@@ -774,24 +1076,25 @@ void DSTouchTransport::OnBusiness(
 	switch(userCmd)
 	{
 		case CMD_PARAM_LIST:
-			if(len >= 152)
+			if((len == 152) && (rd16(payload) == CMD_PARAM_LIST))
 			{
 				ParseParameters(payload, len, m_params);
 				m_haveParams = true;
 			}
 			else
-				LogWarning("DSTouchTransport: short parameter block (%zu bytes)\n", len);
+				LogWarning("DSTouchTransport: invalid parameter block (%zu bytes)\n", len);
 			break;
 
 		case CMD_WAVE_HEAD:
 			{
-				if(len < 40)
+				if((len < 40) || (rd16(payload) != CMD_WAVE_HEAD))
 				{
-					LogWarning("DSTouchTransport: short waveform header (%zu bytes)\n", len);
+					LogWarning("DSTouchTransport: invalid waveform header (%zu bytes)\n", len);
 					break;
 				}
 
-				// A new frame starts here. Batches are monotonic so old ACK state is dead.
+				// A new frame starts here. Batches are monotonic, so the per batch masks can stay
+				// as they are; they keep deduplicating sections of this frame that span batches.
 				m_partialFrame = Frame();
 				m_partialFrame.head.isCross            = rd16(payload + 2);
 				m_partialFrame.head.enabledChannels    = rd16(payload + 4);
@@ -801,15 +1104,18 @@ void DSTouchTransport::OnBusiness(
 				m_partialFrame.head.maxSampleRate      = rd64(payload + 32);
 				m_inFrame = true;
 
-				// Only deduplicate within a frame
-				m_seenSections.clear();
-				m_seenSections.insert(make_pair(batch, section));
-
+				// Data sections are reassembled by (batch, section) at WAVE_END: a lost section is
+				// retransmitted after the ones behind it, so arrival order is not the byte order.
+				m_frameSections.clear();
 				if((m_partialFrame.head.bytesNum > 0) &&
 					(m_partialFrame.head.bytesNum < (64u * 1024u * 1024u)))
 				{
-					m_partialFrame.data.reserve((size_t)m_partialFrame.head.bytesNum);
+					m_frameSections.reserve((size_t)(m_partialFrame.head.bytesNum / 1462 + 16));
 				}
+
+				m_frameBatch = batch;
+				m_frameSection = section;
+				m_frameOutOfOrder = false;
 
 				LogDebug("DSTouchTransport: frame start, %llu bytes, depth %llu, %u channels\n",
 					(unsigned long long)m_partialFrame.head.bytesNum,
@@ -824,21 +1130,53 @@ void DSTouchTransport::OnBusiness(
 				LogWarning("DSTouchTransport: waveform data without a header, dropping\n");
 				break;
 			}
-			m_partialFrame.data.insert(m_partialFrame.data.end(), payload, payload + len);
+			{
+				// Track arrival order only for diagnostics; the assembly sorts at WAVE_END.
+				int32_t batchDelta = (int32_t)(batch - m_frameBatch);
+				if((batchDelta < 0) || ((batchDelta == 0) && (section <= m_frameSection)))
+					m_frameOutOfOrder = true;
+				m_frameBatch = batch;
+				m_frameSection = section;
+
+				FrameSection s;
+				s.batch = batch;
+				s.section = section;
+				s.data.assign(payload, payload + len);
+				m_frameSections.push_back(std::move(s));
+			}
 			break;
 
 		case CMD_WAVE_END:
 			if(m_inFrame)
 			{
-				// Acknowledge the end packet right away so the module can finish its ACK wait
-				// before we start the next acquisition cycle.
-				FlushAcks();
+				// Put the sections back into wire order before handing the frame over
+				stable_sort(m_frameSections.begin(), m_frameSections.end(),
+					[](const FrameSection& a, const FrameSection& b)
+					{
+						if(a.batch != b.batch)
+							return a.batch < b.batch;
+						return a.section < b.section;
+					});
+
+				size_t total = 0;
+				for(auto& s : m_frameSections)
+					total += s.data.size();
+				m_partialFrame.data.clear();
+				m_partialFrame.data.reserve(total);
+				for(auto& s : m_frameSections)
+					m_partialFrame.data.insert(m_partialFrame.data.end(), s.data.begin(), s.data.end());
+
+				if(m_frameOutOfOrder)
+				{
+					LogDebug("DSTouchTransport: frame had out of order sections, reassembled by index\n");
+				}
 
 				// Keep a small backlog so the UI thread never starves, but don't grow without bound
 				while(m_frames.size() >= 2)
 					m_frames.pop_front();
 				m_frames.push_back(std::move(m_partialFrame));
 				m_partialFrame = Frame();
+				m_frameSections.clear();
 				m_inFrame = false;
 				LogDebug("DSTouchTransport: frame complete (%zu bytes)\n",
 					m_frames.back().data.size());
@@ -848,6 +1186,7 @@ void DSTouchTransport::OnBusiness(
 		case CMD_ERROR:
 			LogWarning("DSTouchTransport: instrument reported a waveform transfer error\n");
 			m_partialFrame = Frame();
+			m_frameSections.clear();
 			m_inFrame = false;
 			m_transferError = true;
 			break;
@@ -855,6 +1194,7 @@ void DSTouchTransport::OnBusiness(
 		case CMD_WAVE_CANCEL:
 			LogDebug("DSTouchTransport: waveform transfer cancelled\n");
 			m_partialFrame = Frame();
+			m_frameSections.clear();
 			m_inFrame = false;
 			m_transferError = true;
 			break;

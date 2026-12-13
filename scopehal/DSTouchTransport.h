@@ -166,7 +166,9 @@ public:
 	/**
 		@brief Request the current parameter block and wait for the reply
 
-		Must not be called while a waveform transfer is in progress.
+		Retries the request up to three times, and never sends it while a waveform transfer is in
+		progress (the module's reliable layer rejects it then). If a transfer is running it waits
+		for it to finish first, up to the timeout.
 	 */
 	bool RequestParameters(Parameters& params, unsigned int timeoutMs = 3000);
 
@@ -233,11 +235,17 @@ protected:
 	///@brief Process a reassembled reliable packet payload
 	void OnBusiness(uint32_t batch, uint16_t section, uint16_t userCmd, const uint8_t* payload, size_t len);
 
-	///@brief Queue an ACK for a batch, or send immediately if the window is full
-	void QueueAck(uint32_t batch, uint16_t section);
+	///@brief Handle one reliable fragment: drop stale/duplicate sections, ACK and dispatch it
+	void OnFragment(uint32_t batch, uint16_t section, uint16_t userCmd, const uint8_t* payload, size_t len);
 
-	///@brief Send all queued ACKs
+	///@brief Send one ACK packet for a batch
+	void SendAck(uint32_t batch, uint32_t mask);
+
+	///@brief Send every ACK that is still pending
 	void FlushAcks();
+
+	///@brief Forget all per-session receive/ACK state (called after a new login)
+	void ResetSessionState();
 
 	///@brief Parse the 152 byte parameter block
 	static void ParseParameters(const uint8_t* payload, size_t len, Parameters& out);
@@ -289,14 +297,31 @@ protected:
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// Reliable receive state
 
-	///@brief Per batch received-section bitmaps
-	std::map<uint32_t, uint32_t> m_rxMasks;
+	///@brief Per batch receive and ACK bookkeeping
+	struct RxBatchState
+	{
+		///@brief Received section bitmap
+		uint32_t mask = 0;
+
+		///@brief Bitmap of the last ACK sent for this batch
+		uint32_t lastAckMask = 0;
+
+		///@brief Time the last ACK for this batch was sent
+		uint64_t lastAckMs = 0;
+
+		///@brief True once an ACK was sent for this batch
+		bool acked = false;
+	};
+
+	///@brief Per batch state, keyed by batch id (monotonic)
+	std::map<uint32_t, RxBatchState> m_rxBatches;
 
 	///@brief Batches with a pending ACK
 	std::set<uint32_t> m_ackPending;
 
-	///@brief (batch, section) pairs already processed, to drop retransmissions
-	std::set<std::pair<uint32_t, uint16_t> > m_seenSections;
+	///@brief Highest batch seen so far; late fragments from older batches are dropped
+	uint32_t m_newestBatch;
+	bool m_haveBatch;
 
 	///@brief Parameter block most recently received
 	Parameters m_params;
@@ -306,6 +331,20 @@ protected:
 	///@brief Frame currently being reassembled
 	bool m_inFrame;
 	Frame m_partialFrame;
+
+	///@brief Position of the last fragment appended to the frame, used to detect reordering
+	uint32_t m_frameBatch;
+	uint16_t m_frameSection;
+	bool m_frameOutOfOrder;
+
+	///@brief Raw data sections of the frame being assembled, sorted by (batch, section) at WAVE_END
+	struct FrameSection
+	{
+		uint32_t batch;
+		uint16_t section;
+		std::vector<uint8_t> data;
+	};
+	std::vector<FrameSection> m_frameSections;
 
 	///@brief Completed frames waiting for the driver
 	std::deque<Frame> m_frames;
