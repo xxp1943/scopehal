@@ -224,6 +224,18 @@ public:
 	virtual void SetChannelVoltageRange(size_t i, size_t stream, float range) =0;
 
 	/**
+		@brief Gets the discrete vertical ranges (full scale) supported by a channel.
+
+		Returns an empty list for instruments without a discrete range table. The channel
+		properties dialog then falls back to a free-form range input.
+
+		@param i			Zero-based index of channel
+		@param stream		Zero-based index of stream within channel
+	 */
+	virtual std::vector<float> GetAvailableVoltageRanges(size_t i, size_t stream)
+	{ (void)i; (void)stream; return {}; }
+
+	/**
 		@brief Determines if a channel has a probe connected which supports the "auto zero" feature.
 
 		This is typically true for power rail and differential probes and false for most others.
@@ -856,6 +868,17 @@ public:
 		@brief Returns true if the instrument has at least one time-domain channel
 	 */
 	virtual bool HasTimebaseControls();
+
+	/**
+		@brief Returns true if the timebase can be expressed as a sample time / time per division
+
+		Only frames with a per-channel sample rate and memory depth implemented report this; the
+		Stream Browser then offers "Time/div" and "Sample time" drop-downs next to the sample rate
+		and memory depth. It is opt-in so drivers that cannot compute a meaningful time window do
+		not show nonsense.
+	 */
+	virtual bool HasTimebaseTimeControls()
+	{ return false; }
 
 	//TODO: window controls
 

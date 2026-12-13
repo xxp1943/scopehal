@@ -601,6 +601,26 @@ void DSTouchOscilloscope::SetChannelVoltageRange(size_t i, size_t /*stream*/, fl
 	m_configDirty = true;
 }
 
+/**
+	@brief Returns the full-scale ranges the current probe ratio can produce
+
+	The protocol's V/div table is at the BNC; the range reported to the UI is at the probe tip,
+	so it scales with the probe attenuation.
+ */
+vector<float> DSTouchOscilloscope::GetAvailableVoltageRanges(size_t i, size_t /*stream*/)
+{
+	vector<float> ret;
+	if(!IsValidChannel(i))
+		return ret;
+
+	double atten = m_params.channels[i].ratio1000 / 1000.0;
+	for(size_t k = 0; VdivTable()[k] != 0; k++)
+		ret.push_back((float)(((double)VdivTable()[k] / 1000000.0) * atten * 8.0));
+
+	sort(ret.begin(), ret.end());
+	return ret;
+}
+
 OscilloscopeChannel* DSTouchOscilloscope::GetExternalTrigger()
 {
 	return nullptr;

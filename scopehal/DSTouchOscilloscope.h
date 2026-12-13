@@ -91,6 +91,11 @@ public:
 	virtual std::vector<unsigned int> GetChannelBandwidthLimiters(size_t i) override;
 	virtual float GetChannelVoltageRange(size_t i, size_t stream) override;
 	virtual void SetChannelVoltageRange(size_t i, size_t stream, float range) override;
+	virtual std::vector<float> GetAvailableVoltageRanges(size_t i, size_t stream) override;
+
+	///@brief The driver knows the acquisition window as depth / sample rate
+	virtual bool HasTimebaseTimeControls() override
+	{ return true; }
 	virtual OscilloscopeChannel* GetExternalTrigger() override;
 	virtual float GetChannelOffset(size_t i, size_t stream) override;
 	virtual void SetChannelOffset(size_t i, size_t stream, float offset) override;
