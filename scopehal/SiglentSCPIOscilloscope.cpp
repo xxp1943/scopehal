@@ -104,6 +104,7 @@ static const struct
 static const std::chrono::milliseconds c_trigger_delay(1000);	 // Delay required when forcing trigger
 static const char* c_custom_thresh = "CUSTOM,";					 // Prepend string for custom digital threshold
 static const float c_thresh_thresh = 0.01f;						 // Zero equivalence threshold for fp comparisons
+static const uint32_t c_max_segmented_sequences = 1000000;			 // Sanity limit on sequence count parsed from the waveform descriptor
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Construction / destruction
@@ -1719,6 +1720,9 @@ bool SiglentSCPIOscilloscope::ReadWavedescs(
 		anyDigitalEnabled |= digitalEnabled[i];
 	}
 
+	//If any preamble read fails, the corresponding buffer is left uninitialized/garbage and must not be parsed
+	bool failed = false;
+
 	for(unsigned int i = 0; i < m_analogChannelCount ; i++)
 	{	// Read Wavedesc only for analog channels
 		if(analogEnabled[i] || (!anyAnalogEnabled && i == 0))
@@ -1726,14 +1730,17 @@ bool SiglentSCPIOscilloscope::ReadWavedescs(
 			m_transport->SendCommand(":WAVEFORM:SOURCE C" + to_string(i + 1) + ";:WAVEFORM:PREAMBLE?");
 			size_t readBytes;
 			if(WAVEDESC_SIZE != ReadWaveformBlock(WAVEDESC_SIZE,readBytes,wavedescs[i]))
+			{
 				LogError("ReadWaveformBlock for wavedesc %u failed, readBytes = %zu\n", i, readBytes);
+				failed = true;
+			}
 
 			// Read 0x0A 0x0A trailer
 			m_transport->ReadReply();
 		}
 	}
 
-	return true;
+	return !failed;
 }
 
 time_t SiglentSCPIOscilloscope::ExtractTimestamp(unsigned char* wavedesc, double& basetime)
@@ -2059,7 +2066,7 @@ bool SiglentSCPIOscilloscope::AcquireData()
 {
 	// Transfer buffers
 	size_t analogWaveformDataSize[MAX_ANALOG] {0};
-	char wavedescs[MAX_ANALOG][WAVEDESC_SIZE];
+	char wavedescs[MAX_ANALOG][WAVEDESC_SIZE] = {};
 	char* digitalWaveformDataBytes[MAX_DIGITAL] {nullptr};
 	size_t digitalWaveformDataSize[MAX_DIGITAL] {0};
 	std::string digitalWaveformData;
@@ -2081,6 +2088,18 @@ bool SiglentSCPIOscilloscope::AcquireData()
 	double* pwtime = NULL;
 	char tmp[128];
 	size_t readBytes;
+
+	//Re-arm the trigger so the scope keeps capturing (unless single-shot mode).
+	//Used on the normal path and when an acquisition has to be abandoned, so that
+	//a transient protocol error doesn't leave the instrument stopped forever.
+	auto rearm = [this]()
+	{
+		if(!m_triggerOneShot)
+		{
+			sendOnly(":TRIGGER:MODE SINGLE");
+			m_triggerArmed = true;
+		}
+	};
 
 	//Acquire the data (but don't parse it)
 
@@ -2209,7 +2228,12 @@ bool SiglentSCPIOscilloscope::AcquireData()
 		// --------------------------------------------------
 		case PROTOCOL_E11:
 			if(!ReadWavedescs(wavedescs, analogEnabled, digitalEnabled, anyAnalogEnabled, anyDigitalEnabled))
+			{
+				//Preamble could not be read. The buffers are unusable, so abandon this acquisition,
+				//but keep the scope capturing so a transient error doesn't stop it permanently.
+				rearm();
 				return false;
+			}
 
 			//Grab the WAVEDESC from the first enabled channel
 			for(unsigned int i = 0; i < m_analogChannelCount; i++)
@@ -2226,7 +2250,18 @@ bool SiglentSCPIOscilloscope::AcquireData()
 			{
 				uint32_t trigtime_len = *reinterpret_cast<uint32_t*>(pdesc + 48);
 				if(trigtime_len > 0)
+				{
+					//Two doubles (16 bytes) of timestamp data per sequence
 					num_sequences = trigtime_len / 16;
+
+					//Sanity check: a desynced or garbage preamble can report an absurd value
+					if( (num_sequences == 0) || (num_sequences > c_max_segmented_sequences) )
+					{
+						LogError("Invalid sequence count %u (trigtime_len = %u), aborting acquisition\n", num_sequences, trigtime_len);
+						rearm();
+						return false;
+					}
+				}
 			}
 
 			//No WAVEDESCs, look at digital channels
@@ -2251,8 +2286,21 @@ bool SiglentSCPIOscilloscope::AcquireData()
 				//Read the timestamps if we're doing segmented capture
 				ttime = ExtractTimestamp(pdesc, basetime);
 				if(num_sequences > 1)
+				{
 					wavetime = m_transport->ReadReply();
-				pwtime = reinterpret_cast<double*>(&wavetime[16]);	  //skip 16-byte SCPI header
+
+					//Two doubles (16 bytes) per sequence, after a 16 byte SCPI header
+					size_t needed = 16 + (16 * static_cast<size_t>(num_sequences));
+					if(wavetime.size() < needed)
+					{
+						LogError("Incomplete waveform timestamp data: got %zu bytes, need %zu for %u sequences, aborting acquisition\n",
+							wavetime.size(), needed, num_sequences);
+						ChannelsDownloadFinished();
+						rearm();
+						return false;
+					}
+					pwtime = reinterpret_cast<double*>(&wavetime[16]);	  //skip 16-byte SCPI header
+				}
 
 				//QUIRK: On SDS2000X+ with firmware 1.3.9R6 and older, the SCPI length header reports the
 				//sample count rather than size in bytes! Firmware 1.3.9R10 and newer reports size in bytes.
@@ -2451,12 +2499,7 @@ bool SiglentSCPIOscilloscope::AcquireData()
 				}
 
 				//At this point all data has been read so the scope is free to go do its thing while we crunch the results.
-				//Re-arm the trigger if not in one-shot mode
-				if(!m_triggerOneShot)
-				{
-					sendOnly(":TRIGGER:MODE SINGLE");
-					m_triggerArmed = true;
-				}
+				rearm();
 
 				//Process analog waveforms
 				waveforms.resize(m_analogChannelCount);
