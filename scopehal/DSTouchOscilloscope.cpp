@@ -182,15 +182,6 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	LogDebug("DSTouchOscilloscope: connected to %s, max sample rate %llu Sa/s\n",
 		m_model_name.c_str(), (unsigned long long)m_maxSampleRate);
 
-	// Seed the requested vertical range from the instrument's current settings
-	for(size_t i = 0; i < 2; i++)
-	{
-		double vdiv = m_params.channels[i].vdivUv / 1000000.0;
-		double atten = m_params.channels[i].ratio1000 / 1000.0;
-		m_requestedRange[i] = (float)(vdiv * atten * 8.0);
-		m_requestedRangeValid[i] = true;
-	}
-
 	// The instrument is not put into sync mode here: it is entered when the user starts sampling
 	// and left again as soon as sampling stops, so the panel stays usable while we are idle.
 	// Do not overwrite the instrument's triggering mode, hysteresis or channel units here: the
@@ -309,6 +300,16 @@ bool DSTouchOscilloscope::RefreshParams()
 	// Keep the trigger away from a channel that isn't being captured
 	if(m_params.trigChannel >= 2)
 		m_params.trigChannel = 0;
+
+	// Reset the UI's requested range to what the instrument reports. On refresh this replaces any
+	// previous zoom state so front-panel range/probe changes become visible in software.
+	for(size_t i = 0; i < 2; i++)
+	{
+		double vdiv = m_params.channels[i].vdivUv / 1000000.0;
+		double atten = m_params.channels[i].ratio1000 / 1000.0;
+		m_requestedRange[i] = (float)(vdiv * atten * 8.0);
+		m_requestedRangeValid[i] = true;
+	}
 
 	// Import the channel measurement units from the instrument
 	SyncChannelUnitsFromParams();
