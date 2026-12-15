@@ -496,7 +496,13 @@ void Oscilloscope::DoLoadConfiguration(int version, const YAML::Node& node, IDTa
 
 		Unit yunit = chan->GetYAxisUnits(0);
 		if(cnode["yunit"])
+		{
 			yunit = Unit(cnode["yunit"].as<string>());
+			if(GetAvailableChannelUnits(chan->GetIndex()).empty())
+				chan->SetYAxisUnits(yunit, 0);
+			else
+				SetChannelUnit(chan->GetIndex(), yunit);
+		}
 		if(cnode["vrange"])
 			chan->SetVoltageRange(cnode["vrange"].as<float>(), 0);
 		if(cnode["offset"])

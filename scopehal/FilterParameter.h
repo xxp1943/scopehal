@@ -193,6 +193,8 @@ public:
 	 */
 	void AddEnumValue(const std::string& name, int value)
 	{
+		if(m_forwardEnumMap.find(name) == m_forwardEnumMap.end())
+			m_enumNames.push_back(name);
 		m_forwardEnumMap[name] = value;
 		m_reverseEnumMap[value] = name;
 		m_enumSignal.emit();
@@ -203,8 +205,8 @@ public:
 	 */
 	void GetEnumValues(std::vector<std::string>& values)
 	{
-		for(auto it : m_forwardEnumMap)
-			values.push_back(it.first);
+		for(auto& name : m_enumNames)
+			values.push_back(name);
 	}
 
 	/**
@@ -214,6 +216,7 @@ public:
 	{
 		m_forwardEnumMap.clear();
 		m_reverseEnumMap.clear();
+		m_enumNames.clear();
 		m_enumSignal.emit();
 	}
 
@@ -272,6 +275,7 @@ protected:
 
 	std::map<std::string, int>	m_forwardEnumMap;
 	std::map<int, std::string>	m_reverseEnumMap;
+	std::vector<std::string>	m_enumNames;
 
 	std::vector<T8B10BSymbol>	m_8b10bPattern;
 

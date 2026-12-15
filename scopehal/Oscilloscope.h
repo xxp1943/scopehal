@@ -236,6 +236,27 @@ public:
 	{ (void)i; (void)stream; return {}; }
 
 	/**
+		@brief Gets the units this channel can be configured to measure
+
+		Returns an empty list if the channel measurement unit is not configurable.
+
+		@param i			Zero-based index of channel
+	 */
+	virtual std::vector<Unit> GetAvailableChannelUnits(size_t i)
+	{ (void)i; return {}; }
+
+	/**
+		@brief Sets the measurement unit for a channel
+
+		Drivers should also update the channel's Y axis unit.
+
+		@param i		Zero-based index of channel
+		@param unit		Unit to measure in (for example volts or amps)
+	 */
+	virtual void SetChannelUnit(size_t i, Unit unit)
+	{ (void)i; (void)unit; }
+
+	/**
 		@brief Determines if a channel has a probe connected which supports the "auto zero" feature.
 
 		This is typically true for power rail and differential probes and false for most others.

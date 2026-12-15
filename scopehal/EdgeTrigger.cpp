@@ -38,6 +38,7 @@
 #include "EdgeTrigger.h"
 #include "AgilentOscilloscope.h"
 #include "RSRTB2kOscilloscope.h"
+#include "DSTouchOscilloscope.h"
 
 using namespace std;
 
@@ -52,6 +53,7 @@ using namespace std;
 EdgeTrigger::EdgeTrigger(Oscilloscope* scope)
 	: Trigger(scope)
 	, m_edgetype(m_parameters["Edge"])
+	, m_triggerHysteresis(m_parameters["Trigger Hysteresis"])
 	, m_couplingtype(m_parameters["Coupling"])
 	, m_hfrejectstate(m_parameters["Reject HF"])
 	, m_noiserejectstate(m_parameters["Reject Noise"])
@@ -64,6 +66,15 @@ EdgeTrigger::EdgeTrigger(Oscilloscope* scope)
 	m_edgetype.AddEnumValue("Rising", EDGE_RISING);
 	m_edgetype.AddEnumValue("Falling", EDGE_FALLING);
 	m_edgetype.AddEnumValue("Any", EDGE_ANY);
+
+	//Trigger hysteresis step (0..15). The default matches the instrument's power-on value and is
+	//refreshed from the hardware when we connect.
+	m_triggerHysteresis = FilterParameter(FilterParameter::TYPE_ENUM, Unit(Unit::UNIT_COUNTS));
+	for(int i=0; i<=15; i++)
+		m_triggerHysteresis.AddEnumValue(to_string(i), i);
+	m_triggerHysteresis.SetIntVal(9);
+	if(dynamic_cast<DSTouchOscilloscope*>(scope) == nullptr)
+		m_triggerHysteresis.MarkHidden();
 
 	//Only Agilent scopes are known to support this
 	if(dynamic_cast<AgilentOscilloscope*>(scope) != nullptr)

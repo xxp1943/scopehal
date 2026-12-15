@@ -92,6 +92,8 @@ public:
 	virtual float GetChannelVoltageRange(size_t i, size_t stream) override;
 	virtual void SetChannelVoltageRange(size_t i, size_t stream, float range) override;
 	virtual std::vector<float> GetAvailableVoltageRanges(size_t i, size_t stream) override;
+	virtual std::vector<Unit> GetAvailableChannelUnits(size_t i) override;
+	virtual void SetChannelUnit(size_t i, Unit unit) override;
 
 	///@brief The driver knows the acquisition window as depth / sample rate
 	virtual bool HasTimebaseTimeControls() override
@@ -148,6 +150,12 @@ protected:
 	///@brief Re-read the whole parameter block from the module
 	bool RefreshParams();
 
+	///@brief Apply the channel voltage/current units from m_params to the software channels
+	void SyncChannelUnitsFromParams();
+
+	///@brief Keep the trigger level parameter units in sync with the trigger source channel
+	void UpdateTriggerLevelUnits();
+
 	///@brief True if the given channel is physically present
 	bool IsValidChannel(size_t i);
 
@@ -157,19 +165,19 @@ protected:
 	///@brief Samples per channel for the current depth / channel count
 	uint64_t DepthPerChannel();
 
-	///@brief Volts per ADC code at the probe tip for a channel
+	///@brief Numeric scale per ADC code at the probe tip for a channel (V or A, depending on channel unit)
 	double VoltsPerCode(size_t i);
 
-	///@brief ADC code (10..245) for a voltage at the probe tip on a channel
+	///@brief ADC code (10..245) for a value at the probe tip on a channel
 	uint16_t VoltsToAdcCode(size_t i, double volts);
 
-	///@brief Voltage at the probe tip for an ADC code on a channel
+	///@brief Value at the probe tip for an ADC code on a channel
 	double AdcCodeToVolts(size_t i, uint16_t code);
 
-	///@brief ADC code for a trigger level voltage, using the channel's current 0 V code
+	///@brief ADC code for a trigger level, using the channel's current zero code
 	uint16_t VoltsToTriggerCode(size_t i, double volts);
 
-	///@brief Trigger level voltage for an ADC code, using the channel's current 0 V code
+	///@brief Trigger level for an ADC code, using the channel's current zero code
 	double TriggerCodeToVolts(size_t i, uint16_t code);
 
 	///@brief Re-send the trigger position after changing depth or channel count.
@@ -307,7 +315,7 @@ protected:
 	///@brief Time the real trigger level was last (re)sent while waiting for the trigger
 	uint64_t m_lastRestoreMs;
 
-	///@brief Requested vertical range per channel, in volts at the probe tip
+	///@brief Requested vertical range per channel, at the probe tip (V or A depending on channel unit)
 
 	//The instrument only accepts discrete vertical gain steps, but the UI zooms by multiplying
 	//the current range by 0.9 per wheel tick. Reporting the quantized hardware value makes every

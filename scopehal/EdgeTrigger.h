@@ -78,6 +78,16 @@ public:
 	EdgeType GetType()
 	{ return (EdgeType) m_edgetype.GetIntVal(); }
 
+	/**
+		@brief Sets the trigger hysteresis step (0..15, DSTouch only)
+	 */
+	void SetHysteresis(int value)
+	{ m_triggerHysteresis.SetIntVal(value); }
+
+	///@brief Gets the trigger hysteresis step
+	int GetHysteresis()
+	{ return (int)m_triggerHysteresis.GetIntVal(); }
+
 	virtual bool ValidateChannel(size_t i, StreamDescriptor stream) override;
 
 	static std::string GetTriggerName();
@@ -126,6 +136,9 @@ protected:
 
 	///@brief Type of edge to trigger on
 	FilterParameter& m_edgetype;
+
+	///@brief Trigger hysteresis step (DSTouch specific)
+	FilterParameter& m_triggerHysteresis;
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// All of these are RTB2000 specific for now

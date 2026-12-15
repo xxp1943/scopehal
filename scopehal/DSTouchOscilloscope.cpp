@@ -54,6 +54,9 @@ using namespace std;
 static const double ADC_MID             = 128.0;
 static const double ADC_CODES_PER_DIV   = 235.0 / 8.0;
 
+///@brief Fallback hysteresis step used only when no valid value is stored (matches the instrument default)
+static const uint64_t TRIGGER_MARGIN_DEFAULT = 9;
+
 ///@brief The scope always runs at full sample rate unless it has to slow down to fill the requested window
 static const uint64_t DS4T252_MAX_RATE  = 200000000ULL;
 static const uint64_t DS4T1012_MAX_RATE = 1000000000ULL;
@@ -118,7 +121,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	, m_modelId(MODEL_DS4T252)
 	, m_maxSampleRate(DS4T252_MAX_RATE)
 	, m_tr(dynamic_cast<DSTouchTransport*>(transport))
-	, m_triggerMargin(9)
+	, m_triggerMargin(TRIGGER_MARGIN_DEFAULT)
 	, m_acqMode(ACQ_NONE)
 	, m_stopSent(false)
 	, m_captureStartMs(0)
@@ -190,18 +193,10 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 
 	// The instrument is not put into sync mode here: it is entered when the user starts sampling
 	// and left again as soon as sampling stops, so the panel stays usable while we are idle.
-	// Everything below is just parameter setup, which the module caches and applies at RUN.
-	SendSCPI(":TRIGger:Mode 0x%016llX", 0ULL);
-	SendSCPI(":TRIGger:Margin 0x%016llX", m_triggerMargin);
-
-	// Our channels are voltage channels; make sure the instrument isn't left in current mode
-	// from a previous panel session, otherwise the scope shows uA/div and the scaling is wrong.
-	for(size_t i = 0; i < 2; i++)
-	{
-		SendSCPI(":PROBEunit 0x%016llX,0x%016llX", (unsigned long long)i, 0ULL);
-		m_params.channels[i].unit = 0;
-	}
-
+	// Do not overwrite the instrument's triggering mode, hysteresis or channel units here: the
+	// parameter block read by RefreshParams() is the source of truth and has already been synced
+	// into the software trigger and channel settings.
+	//
 	// Make sure the trigger position is valid for the current depth / channel count.
 	// This must never be skipped: the module would compute an out of range percentage and the
 	// instrument would reject the entire configuration with 0xF5, leaving us reading stale data.
@@ -315,6 +310,9 @@ bool DSTouchOscilloscope::RefreshParams()
 	if(m_params.trigChannel >= 2)
 		m_params.trigChannel = 0;
 
+	// Import the channel measurement units from the instrument
+	SyncChannelUnitsFromParams();
+
 	{
 		size_t ch = m_params.trigChannel;
 		if(m_sentinelActive)
@@ -323,6 +321,7 @@ bool DSTouchOscilloscope::RefreshParams()
 			// trigger settings, and do not let it overwrite what we still have to restore.
 			m_params.channels[ch].triggerLevelCode = m_triggerLevelCode;
 			m_params.trigType = m_triggerTypeCode;
+			m_params.trigMargin = m_triggerMargin;
 		}
 		else
 		{
@@ -339,13 +338,49 @@ bool DSTouchOscilloscope::RefreshParams()
 				// The sentinel also forces a falling edge with maximum hysteresis; go back to the
 				// driver defaults so the scope can trigger again.
 				m_params.trigType = 0;
+				m_params.trigMargin = TRIGGER_MARGIN_DEFAULT;
 			}
 			m_triggerLevelCode = m_params.channels[ch].triggerLevelCode;
 			m_triggerTypeCode = m_params.trigType;
+			m_triggerMargin = m_params.trigMargin & 0xF;
+			m_params.trigMargin = m_triggerMargin;
 		}
 	}
 
+	// Reflect the readback in the software trigger settings
+	PullTrigger();
+
 	return true;
+}
+
+void DSTouchOscilloscope::SyncChannelUnitsFromParams()
+{
+	for(size_t i = 0; i < 2; i++)
+	{
+		uint16_t code = (m_params.channels[i].unit == 1) ? 1 : 0;
+		m_params.channels[i].unit = code;
+		m_channels[i]->SetYAxisUnits(Unit(code ? Unit::UNIT_AMPS : Unit::UNIT_VOLTS), 0);
+	}
+}
+
+void DSTouchOscilloscope::UpdateTriggerLevelUnits()
+{
+	auto et = dynamic_cast<EdgeTrigger*>(m_trigger);
+	if(!et)
+		return;
+
+	auto src = et->GetInput(0).m_channel;
+	if(!src)
+		return;
+
+	size_t ch = src->GetIndex();
+	if(!IsValidChannel(ch))
+		return;
+
+	Unit unit = (m_params.channels[ch].unit == 1) ? Unit(Unit::UNIT_AMPS) : Unit(Unit::UNIT_VOLTS);
+	et->GetParameter("Lower Level").SetUnit(unit);
+	et->GetParameter("Level Trigger").SetUnit(unit);
+	et->GetParameter("Level Upper").SetUnit(unit);
 }
 
 void DSTouchOscilloscope::FlushConfigCache()
@@ -538,8 +573,8 @@ double DSTouchOscilloscope::TriggerCodeToVolts(size_t i, uint16_t code)
 	if(!IsValidChannel(i))
 		return 0;
 
-	// The trigger level is an absolute ADC code. Its voltage depends on where the channel's
-	// 0 V code currently is, which moves with the vertical offset.
+	// The trigger level is an absolute ADC code. Its value depends on where the channel's
+	// zero code currently is, which moves with the vertical offset.
 	return (code - m_params.channels[i].offsetCode) * VoltsPerCode(i);
 }
 
@@ -588,7 +623,7 @@ void DSTouchOscilloscope::SetChannelVoltageRange(size_t i, size_t /*stream*/, fl
 	uint64_t sel = NearestTableValue(VdivTable(), uv);
 	if(!sel)
 	{
-		LogWarning("DSTouchOscilloscope: no vertical gain available for range %f V\n", range);
+		LogWarning("DSTouchOscilloscope: no vertical gain available for range %f\n", range);
 		return;
 	}
 
@@ -619,6 +654,39 @@ vector<float> DSTouchOscilloscope::GetAvailableVoltageRanges(size_t i, size_t /*
 
 	sort(ret.begin(), ret.end());
 	return ret;
+}
+
+vector<Unit> DSTouchOscilloscope::GetAvailableChannelUnits(size_t i)
+{
+	if(!IsValidChannel(i))
+		return {};
+	return { Unit(Unit::UNIT_VOLTS), Unit(Unit::UNIT_AMPS) };
+}
+
+void DSTouchOscilloscope::SetChannelUnit(size_t i, Unit unit)
+{
+	if(!IsValidChannel(i))
+		return;
+
+	uint16_t code = 0;
+	if(unit.GetType() == Unit::UNIT_AMPS)
+		code = 1;
+	else if(unit.GetType() != Unit::UNIT_VOLTS)
+	{
+		LogWarning("DSTouchOscilloscope: unsupported channel unit \"%s\"\n", unit.ToString().c_str());
+		return;
+	}
+
+	if(m_params.channels[i].unit != code)
+	{
+		SendSCPI(":PROBEunit 0x%016llX,0x%016llX", (unsigned long long)i, (unsigned long long)code);
+		m_params.channels[i].unit = code;
+		m_configDirty = true;
+	}
+
+	// Keep the software representation in sync even if the instrument was already in this mode
+	m_channels[i]->SetYAxisUnits(unit, 0);
+	UpdateTriggerLevelUnits();
 }
 
 OscilloscopeChannel* DSTouchOscilloscope::GetExternalTrigger()
@@ -702,16 +770,27 @@ void DSTouchOscilloscope::PushTrigger()
 	if(!IsValidChannel(ch))
 		return;
 
+	int margin = et->GetHysteresis();
+	if(margin < 0)
+		margin = 0;
+	if(margin > 15)
+		margin = 15;
+	m_triggerMargin = (uint64_t)margin;
+	if(et->GetHysteresis() != margin)
+		et->SetHysteresis(margin);
+	UpdateTriggerLevelUnits();
+
 	uint64_t edge = (et->GetType() == EdgeTrigger::EDGE_FALLING) ? 1 : 0;
 	SendSCPI(":TRIGger:Channel 0x%016llX,0x%016llX", (unsigned long long)ch, 1ULL);
 	SendSCPI(":TRIGger:Type 0x%016llX", (unsigned long long)edge);
-	SendSCPI(":TRIGger:Margin 0x%016llX", m_triggerMargin);
+	SendSCPI(":TRIGger:Margin 0x%016llX", (unsigned long long)m_triggerMargin);
 
 	uint16_t code = VoltsToTriggerCode(ch, et->GetLevel());
 	SendSCPI(":ANALOG:CHANNEL:TRIGGERlevel 0x%016llX,0x%016llX", (unsigned long long)ch, (unsigned long long)code);
 
 	m_params.trigChannel = (uint16_t)ch;
 	m_params.trigType = (uint16_t)edge;
+	m_params.trigMargin = m_triggerMargin;
 	m_params.channels[ch].triggerLevelCode = code;
 	m_triggerLevelCode = code;
 	m_triggerTypeCode = (uint16_t)edge;
@@ -734,6 +813,8 @@ void DSTouchOscilloscope::PullTrigger()
 	et->SetType(m_params.trigType ? EdgeTrigger::EDGE_FALLING : EdgeTrigger::EDGE_RISING);
 	et->SetInput(0, StreamDescriptor(GetOscilloscopeChannel(ch), 0), true);
 	et->SetLevel((float)TriggerCodeToVolts(ch, m_params.channels[ch].triggerLevelCode));
+	et->SetHysteresis((int)m_triggerMargin);
+	UpdateTriggerLevelUnits();
 }
 
 Oscilloscope::TriggerMode DSTouchOscilloscope::PollTrigger()
@@ -1365,7 +1446,7 @@ void DSTouchOscilloscope::SendFullConfig()
 	SendConfigSCPI(":TRIGger:Mode 0x%016llX", (unsigned long long)trigMode);
 	SendConfigSCPI(":TRIGger:Channel 0x%016llX,0x%016llX", (unsigned long long)trigCh, 1ULL);
 	SendConfigSCPI(":TRIGger:Type 0x%016llX", (unsigned long long)m_triggerTypeCode);
-	SendConfigSCPI(":TRIGger:Margin 0x%016llX", (unsigned long long)m_triggerMargin);
+	SendConfigSCPI(":TRIGger:Margin 0x%016llX", (unsigned long long)(m_triggerMargin & 0xF));
 
 	for(size_t i = 0; i < 2; i++)
 	{
@@ -1390,7 +1471,7 @@ void DSTouchOscilloscope::SendFullConfig()
 	m_params.trigMode = trigMode;
 	m_params.trigChannel = (uint16_t)trigCh;
 	m_params.trigType = m_triggerTypeCode;
-	m_params.trigMargin = m_triggerMargin;
+	m_params.trigMargin = m_triggerMargin & 0xF;
 	m_params.trigPosition = pos;
 }
 
