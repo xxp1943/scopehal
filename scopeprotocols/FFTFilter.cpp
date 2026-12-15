@@ -165,6 +165,12 @@ void FFTFilter::Refresh(vk::raii::CommandBuffer& cmdBuf, shared_ptr<QueueHandle>
 		SetData(nullptr, 0);
 		return;
 	}
+	if(din->size() == 0)
+	{
+		AddErrorMessage("Missing inputs", "Input waveform is empty");
+		SetData(nullptr, 0);
+		return;
+	}
 
 	//Force unit to uHz at this point, because legacy scopesessions with unit of Hz need to be converted
 	m_xAxisUnit = Unit(Unit::UNIT_MICROHZ);

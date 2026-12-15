@@ -154,8 +154,15 @@ void ACRMSMeasurement::DoRefreshSparse(SparseAnalogWaveform* wfm)
 	for(size_t i = 0; i < (elen - 2); i += 2)
 	{
 		//Measure from edge to 2 edges later, since we find all zero crossings regardless of polarity
-		int64_t start = edges[i] / wfm->m_timescale;
-		int64_t end = edges[i + 2] / wfm->m_timescale;
+		//Edges are absolute timestamps (including triggerPhase), convert them to offsets from the start of the waveform
+		int64_t start = (edges[i] - wfm->m_triggerPhase) / wfm->m_timescale;
+		int64_t end = (edges[i + 2] - wfm->m_triggerPhase) / wfm->m_timescale;
+		if(start < 0)
+			start = 0;
+		if(end >= (int64_t)length)
+			end = (int64_t)length - 1;
+		if(end < start)
+			continue;
 		int64_t j = 0;
 
 		//Simply sum the squares of all values in a cycle after subtracting the DC value
@@ -249,6 +256,7 @@ void ACRMSMeasurement::DoRefreshUniform(
 		ACRMSTrendPushConstants tpush;
 		tpush.timescale		= wfm->m_timescale;
 		tpush.numSamples	= wfm->m_samples.size();
+		tpush.triggerPhase	= wfm->m_triggerPhase;
 		tpush.numEdgePairs	= (elen-1) / 2;
 		tpush.dcBias		= average;
 
@@ -277,8 +285,21 @@ void ACRMSMeasurement::DoRefreshUniform(
 		for(size_t i = 0; i < (elen - 2); i += 2)
 		{
 			//Measure from edge to 2 edges later, since we find all zero crossings regardless of polarity
-			int64_t start = edges[i] / wfm->m_timescale;
-			int64_t end = edges[i + 2] / wfm->m_timescale;
+			//Edges are absolute timestamps (including triggerPhase), convert them to offsets from the start of the waveform
+			int64_t start = (edges[i] - wfm->m_triggerPhase) / wfm->m_timescale;
+			int64_t end = (edges[i + 2] - wfm->m_triggerPhase) / wfm->m_timescale;
+			size_t nout = i/2;
+			if(start < 0)
+				start = 0;
+			if(end >= (int64_t)length)
+				end = (int64_t)length - 1;
+			if(end < start)
+			{
+				cap->m_offsets[nout] = start;
+				cap->m_durations[nout] = 0;
+				cap->m_samples[nout] = 0;
+				continue;
+			}
 			int64_t j = 0;
 
 			//Simply sum the squares of all values in a cycle after subtracting the DC value
@@ -300,7 +321,6 @@ void ACRMSMeasurement::DoRefreshUniform(
 			temp = sqrt(temp);
 
 			//Push values to the waveform
-			size_t nout = i/2;
 			cap->m_offsets[nout] = start;
 			cap->m_durations[nout] = delta;
 			cap->m_samples[nout] = temp;

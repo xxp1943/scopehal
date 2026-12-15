@@ -65,6 +65,7 @@ layout(std430, push_constant) uniform constants
 {
 	int64_t timescale;
 	int64_t numSamples;
+	int64_t triggerPhase;
 	uint numEdgePairs;
 	float dcBias;
 };
@@ -81,8 +82,20 @@ void main()
 	uint i = nthread * 2;
 
 	//Measure from edge to 2 edges later, since we find all zero crossings regardless of polarity
-	int64_t start = pedges[i] / timescale;
-	int64_t end = pedges[i + 2] / timescale;
+	//Edges are absolute timestamps (including triggerPhase), convert them to offsets from the start of the waveform
+	int64_t start = (pedges[i] - triggerPhase) / timescale;
+	int64_t end = (pedges[i + 2] - triggerPhase) / timescale;
+	if(start < 0)
+		start = 0;
+	if(end >= numSamples)
+		end = numSamples - 1;
+	if(end < start)
+	{
+		poutSamples[nthread] = 0;
+		poutOffsets[nthread] = start;
+		poutDurations[nthread] = 0;
+		return;
+	}
 	int64_t j = 0;
 
 	//Simply sum the squares of all values in a cycle after subtracting the DC value

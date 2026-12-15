@@ -112,17 +112,21 @@ void ComplexSpectrogramFilter::Refresh(vk::raii::CommandBuffer& cmdBuf, shared_p
 	auto din_i = dynamic_cast<UniformAnalogWaveform*>(GetInputWaveform(0));
 	auto din_q = dynamic_cast<UniformAnalogWaveform*>(GetInputWaveform(1));
 	auto din_freq = GetInput(2);
-	if(!din_i || !din_q || !din_freq)
+	if(!din_i || !din_q || !din_freq || (din_i->size() == 0) || (din_q->size() == 0))
 	{
 		if(!GetInput(0))
 			AddErrorMessage("Missing inputs", "No I signal input connected");
 		else if(!GetInputWaveform(0))
 			AddErrorMessage("Missing inputs", "No waveform available at I input");
+		else if(din_i->size() == 0)
+			AddErrorMessage("Missing inputs", "I input waveform is empty");
 
 		if(!GetInput(1))
 			AddErrorMessage("Missing inputs", "No Q signal input connected");
 		else if(!GetInputWaveform(1))
 			AddErrorMessage("Missing inputs", "No waveform available at Q input");
+		else if(din_q->size() == 0)
+			AddErrorMessage("Missing inputs", "Q input waveform is empty");
 
 		if(!din_freq)
 			AddErrorMessage("Missing inputs", "No center frequency control input connected");

@@ -175,8 +175,15 @@ void AreaMeasurement::Refresh(
 		for(size_t i = 0; i < (elen - 2); i += 2)
 		{
 			//Measure from edge to 2 edges later, since we find all zero crossings regardless of polarity
-			int64_t start = edges[i] / din->m_timescale;
-			int64_t end = edges[i + 2] / din->m_timescale;
+			//Edges are absolute timestamps (including triggerPhase), convert them to offsets from the start of the waveform
+			int64_t start = (edges[i] - din->m_triggerPhase) / din->m_timescale;
+			int64_t end = (edges[i + 2] - din->m_triggerPhase) / din->m_timescale;
+			if(start < 0)
+				start = 0;
+			if(end >= (int64_t)length)
+				end = (int64_t)length - 1;
+			if(end < start)
+				continue;
 			int64_t j = 0;
 
 			KahanSummation sum;

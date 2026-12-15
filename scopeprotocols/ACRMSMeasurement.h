@@ -50,6 +50,7 @@ struct __attribute__((packed)) ACRMSTrendPushConstants
 {
 	int64_t timescale;
 	int64_t numSamples;
+	int64_t triggerPhase;
 	uint32_t numEdgePairs;
 	float dcBias;
 };
