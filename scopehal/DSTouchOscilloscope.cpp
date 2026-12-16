@@ -291,12 +291,31 @@ bool DSTouchOscilloscope::RefreshParams(RefreshMode mode)
 	if(!m_tr)
 		return false;
 
+	lock_guard<recursive_mutex> acqLock(m_acqMutex);
+
 	DSTouchTransport::Parameters p;
 	bool haveParams = false;
 	bool tryCache = false;
 
+	// A panel-mode scope that is sitting stopped does not answer the module's FF03 read-config
+	// request, which makes cmd=14 return status 2. Enter sync mode for the query when we are not
+	// already in an acquisition session, then leave it again even if the query fails.
+	bool temporarySync = !m_sessionActive;
+	if(temporarySync)
+	{
+		SendSCPI(":CONTROLenabled 0x%016llX,0x%016llX", 0ULL, 1ULL);
+		this_thread::sleep_for(chrono::milliseconds(50));
+	}
+
 	uint16_t status = 0;
 	auto result = m_tr->RequestDeviceParameters(p, status);
+
+	if(temporarySync)
+	{
+		SendSCPI(":CONTROLenabled 0x%016llX,0x%016llX", 0ULL, 0ULL);
+		this_thread::sleep_for(chrono::milliseconds(10));
+	}
+
 	if(result == DSTouchTransport::DeviceParamResult::Ok)
 		haveParams = true;
 	else if(result == DSTouchTransport::DeviceParamResult::StatusError)
