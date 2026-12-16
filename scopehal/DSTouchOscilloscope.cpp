@@ -168,7 +168,7 @@ DSTouchOscilloscope::DSTouchOscilloscope(SCPITransport* transport)
 	PullTrigger();
 
 	// Fetch the current configuration, which also tells us which model we're talking to
-	if(!RefreshParams())
+	if(!RefreshParams(RefreshMode::Initial))
 	{
 		LogError("DSTouchOscilloscope: failed to read the initial parameter block\n");
 		return;
@@ -286,13 +286,53 @@ void DSTouchOscilloscope::BackgroundProcessing()
 		m_tr->Poll();
 }
 
-bool DSTouchOscilloscope::RefreshParams()
+bool DSTouchOscilloscope::RefreshParams(RefreshMode mode)
 {
 	if(!m_tr)
 		return false;
 
 	DSTouchTransport::Parameters p;
-	if(!m_tr->RequestParameters(p))
+	bool haveParams = false;
+	bool tryCache = false;
+
+	uint16_t status = 0;
+	auto result = m_tr->RequestDeviceParameters(p, status);
+	if(result == DSTouchTransport::DeviceParamResult::Ok)
+		haveParams = true;
+	else if(result == DSTouchTransport::DeviceParamResult::StatusError)
+	{
+		const char* reason = "unknown";
+		if(status == 1)
+			reason = "busy";
+		else if(status == 2)
+			reason = "instrument timeout";
+		else if(status == 3)
+			reason = "not available";
+		LogWarning("DSTouchOscilloscope: device parameter readback failed (status %u: %s)\n",
+			status, reason);
+
+		// Initial connection keeps working with the module cache; a manual refresh must not
+		// silently replace the current software values with cached data.
+		if(mode == RefreshMode::Initial)
+			tryCache = true;
+		else
+			return false;
+	}
+	else
+	{
+		LogWarning("DSTouchOscilloscope: no response to device parameter readback, "
+			"falling back to the module parameter cache\n");
+		tryCache = true;
+	}
+
+	if(!haveParams && tryCache)
+	{
+		if(!m_tr->RequestParameters(p))
+			return false;
+		haveParams = true;
+	}
+
+	if(!haveParams)
 		return false;
 
 	m_params = p;
@@ -396,7 +436,7 @@ void DSTouchOscilloscope::FlushConfigCache()
 		return;
 	}
 
-	RefreshParams();
+	RefreshParams(RefreshMode::UserRefresh);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

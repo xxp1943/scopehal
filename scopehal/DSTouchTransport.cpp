@@ -69,6 +69,7 @@ static const uint16_t CMD_WAVE_END            = 8;
 static const uint16_t CMD_ERROR               = 9;
 static const uint16_t CMD_WAVE_CANCEL         = 10;
 static const uint16_t CMD_EXIT_CTRL_MODE      = 11;
+static const uint16_t CMD_DEVICE_PARAM_QUERY  = 14;
 static const uint16_t CMD_LOGIN               = 100;
 static const uint16_t CMD_LOGOUT              = 101;
 static const uint16_t CMD_HEARTBEAT           = 102;
@@ -147,6 +148,8 @@ DSTouchTransport::DSTouchTransport(const string& args)
 	, m_newestBatch(0)
 	, m_haveBatch(false)
 	, m_haveParams(false)
+	, m_deviceParamStatus(0)
+	, m_haveDeviceParamResponse(false)
 	, m_inFrame(false)
 	, m_frameBatch(0)
 	, m_frameSection(0)
@@ -545,9 +548,8 @@ bool DSTouchTransport::Connect()
 	ResetSessionState();
 
 	// Fetch the initial parameter block
-	Parameters params;
-	if(RequestParameters(params, 3000))
-		m_params = params;
+	// The driver performs a device parameter query (cmd=14) in its constructor and falls back to
+	// cmd=1 if needed, so no cached parameter request is needed here.
 
 	return true;
 }
@@ -687,6 +689,47 @@ bool DSTouchTransport::RequestParameters(Parameters& params, unsigned int timeou
 
 	LogWarning("DSTouchTransport: timed out waiting for parameter block\n");
 	return false;
+}
+
+DSTouchTransport::DeviceParamResult DSTouchTransport::RequestDeviceParameters(
+	Parameters& params, uint16_t& status, unsigned int timeoutMs)
+{
+	status = 0;
+	{
+		lock_guard<recursive_mutex> lock(m_rxMutex);
+		if(!m_token)
+			return DeviceParamResult::NoResponse;
+		m_haveDeviceParamResponse = false;
+		m_deviceParamStatus = 0;
+	}
+
+	// The protocol asks for a single query; the module itself waits up to 1 s for the instrument.
+	SendWithToken(CMD_DEVICE_PARAM_QUERY, nullptr, 0);
+
+	uint64_t start = now_ms();
+	while((now_ms() - start) < timeoutMs)
+	{
+		Poll();
+
+		{
+			lock_guard<recursive_mutex> lock(m_rxMutex);
+			if(m_haveDeviceParamResponse)
+			{
+				m_haveDeviceParamResponse = false;
+				status = m_deviceParamStatus;
+				if(status == 0)
+				{
+					params = m_deviceParams;
+					return DeviceParamResult::Ok;
+				}
+				return DeviceParamResult::StatusError;
+			}
+		}
+
+		this_thread::sleep_for(chrono::milliseconds(1));
+	}
+
+	return DeviceParamResult::NoResponse;
 }
 
 bool DSTouchTransport::HasFrame()
@@ -902,6 +945,7 @@ void DSTouchTransport::OnFragment(
 		// windows wait for the receive path to go quiet so the module is not woken mid-window.
 		if((state.mask == ACK_WINDOW_MASK) ||
 			(userCmd == CMD_PARAM_LIST) ||
+			(userCmd == CMD_DEVICE_PARAM_QUERY) ||
 			(userCmd == CMD_WAVE_END) ||
 			(userCmd == CMD_ERROR) ||
 			(userCmd == CMD_WAVE_CANCEL) ||
@@ -935,6 +979,9 @@ void DSTouchTransport::ResetSessionState()
 	m_frameOutOfOrder = false;
 	m_transferError = false;
 	m_exitRequested = false;
+	m_haveDeviceParamResponse = false;
+	m_deviceParamStatus = 0;
+	m_deviceParams = Parameters();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1083,6 +1130,19 @@ void DSTouchTransport::OnBusiness(
 			}
 			else
 				LogWarning("DSTouchTransport: invalid parameter block (%zu bytes)\n", len);
+			break;
+
+		case CMD_DEVICE_PARAM_QUERY:
+			if((len == 152) && (rd16(payload) == CMD_DEVICE_PARAM_QUERY))
+			{
+				uint16_t status = rd16(payload + 2);
+				if(status == 0)
+					ParseParameters(payload, len, m_deviceParams);
+				m_deviceParamStatus = status;
+				m_haveDeviceParamResponse = true;
+			}
+			else
+				LogWarning("DSTouchTransport: invalid device parameter query response (%zu bytes)\n", len);
 			break;
 
 		case CMD_WAVE_HEAD:

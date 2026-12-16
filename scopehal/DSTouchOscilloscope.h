@@ -147,8 +147,18 @@ protected:
 	///@brief Send one configuration SCPI, paced so the module's receive queue is not overrun
 	void SendConfigSCPI(const char* fmt, ...);
 
-	///@brief Re-read the whole parameter block from the module
-	bool RefreshParams();
+	///@brief How RefreshParams() obtains the parameter block
+	enum class RefreshMode
+	{
+		///@brief Initial connection: try the instrument, fall back to the module cache on any failure
+		Initial,
+
+		///@brief User refresh: non-zero status is a failure, missing response falls back to the cache
+		UserRefresh
+	};
+
+	///@brief Re-read the whole parameter block, preferring the instrument's real configuration
+	bool RefreshParams(RefreshMode mode);
 
 	///@brief Apply the channel voltage/current units from m_params to the software channels
 	void SyncChannelUnitsFromParams();

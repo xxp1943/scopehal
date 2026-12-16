@@ -173,6 +173,35 @@ public:
 	bool RequestParameters(Parameters& params, unsigned int timeoutMs = 3000);
 
 	/**
+		@brief Result of a device parameter readback query (cmd=14)
+	 */
+	enum class DeviceParamResult
+	{
+		///@brief The instrument answered with status=0 and valid parameters
+		Ok,
+
+		///@brief The module answered, but the query failed with a non-zero status
+		StatusError,
+
+		///@brief No valid response arrived (old firmware, timeout or malformed reply)
+		NoResponse
+	};
+
+	/**
+		@brief Request the parameter block from the instrument itself (cmd=14)
+
+		Sends a single query without retrying, as required by the protocol. Unlike RequestParameters()
+		this does not return the module's cached parameter table: the module forwards the request to
+		the instrument and replies with the configuration it read back.
+
+		@param params	Receives the parameters when the result is Ok
+		@param status	Receives the protocol status word when a reply arrived
+		@param timeoutMs	How long to wait for the reply
+	 */
+	DeviceParamResult RequestDeviceParameters(
+		Parameters& params, uint16_t& status, unsigned int timeoutMs = 2500);
+
+	/**
 		@brief Wait until the waveform transfer and its ACK exchange have settled
 
 		A frame is handed to the caller as soon as WAVE_END arrives, but the module is still
@@ -326,6 +355,11 @@ protected:
 	///@brief Parameter block most recently received
 	Parameters m_params;
 	bool m_haveParams;
+
+	///@brief Device parameter query (user_cmd=14) response
+	Parameters m_deviceParams;
+	uint16_t m_deviceParamStatus;
+	bool m_haveDeviceParamResponse;
 
 
 	///@brief Frame currently being reassembled
